@@ -342,6 +342,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await server.stop()
 
+    @unittest.skipIf(bridge.websockets is None, "websockets package is not installed")
     async def test_tool_list_change_republishes_the_bridge_catalog(self):
         # Regression: refresh_tools() only moved MCPServer.tools, so Bridge._catalog —
         # the list the extension is handed — stayed stale and a tool a server added at
