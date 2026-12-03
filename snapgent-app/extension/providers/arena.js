@@ -144,18 +144,25 @@ const ZSProvider = (() => {
   // ── A/B "battle" resolution ───────────────────────────────────────────────
   // Arena periodically turns a reply into an A/B comparison: TWO candidates
   // stream side by side with "Continuer avec A / Ignorer / Continuer avec B"
-  // controls. The user asked for the comparison to be dismissed with the skip
+  // controls, localised from the account language ("Lanjutkan dengan A" in
+  // id-ID). The user asked for the comparison to be dismissed with the skip
   // control ("Ignorer" / "Lewati" / "Skip") rather than silently voting for A, so
   // skip is clicked first and committing A is only the fallback. Skip is a
   // heavily rate-limited backend call ("Too many requests" → "Failed to skip
   // battle"), hence MAX_SKIPS_PER_BATTLE: after two failed attempts the battle is
   // committed with "Continuer avec A" instead of looping on a throttled call.
+  // 2026-12-03 locale trap: the id-ID bar the user pasted carries ONLY
+  // "Lanjutkan dengan A/B" (both buttons data-perf-target="vote"), and the
+  // French/English-only regex never matched it - so the battle was never resolved
+  // and the click was left to the user. Labels now cover the account locales and
+  // the bar is located structurally by its vote buttons instead of by copy.
   // Either way the chosen reply lands in the message <ol> as a normal turn, and
   // the rest of the loop parses it with zero special-casing (chip / masking just
   // work). Exact label match only, so a control that merely contains the words
   // isn't hit.
-  const CONT_A_RE = /^\s*(continuer avec a|continue with a)\s*$/i;
-  const SKIP_RE = /^\s*(skip|ignorer|lewati|passer|überspringen|omitir|saltar|pular|salta|verwerfen)\s*$/i;
+  const VOTE_BTN = 'button[data-perf-target="vote"]';
+  const CONT_A_RE = /^\s*(?:lanjutkan dengan a|continuer avec a|continue with a|weiter mit a|continuer av a|continuar con a|fortsetzen mit a|sigue con a|continua con a|a ile devam et|a\u3067\u7d9a\u884c|a\ub85c \uacc4\uc18d)\s*$/i;
+  const SKIP_RE = /^\s*(?:lewati|lewati perbandingan|skip|skip comparison|ignorer|passer|überspringen|omitir|saltar|pular|salta|verwerfen|geç)\s*$/i;
   const MAX_SKIPS_PER_BATTLE = 2;
   // Any committing click is a backend call that can be throttled. enforceComposer
   // runs this every sweep (mutations + the 1.5s tick), so we (1) click at most
@@ -183,6 +190,17 @@ const ZSProvider = (() => {
   function titled(b, re) {
     return re.test((b.textContent || "").trim()) || re.test(ariaOf(b));
   }
+  // The battle bar = the nearest ancestor that owns BOTH candidates' vote
+  // buttons. Climbing past it lands on the page wrapper, whose button count
+  // explodes (sidebar, composer), so the search is capped at four levels.
+  function barOf(btn) {
+    let n = btn.parentElement;
+    for (let i = 0; i < 4 && n; i++, n = n.parentElement) {
+      let votes = 0;
+      for (const b of n.querySelectorAll(VOTE_BTN)) { if (pressable(b) && ++votes >= 2) return n; }
+    }
+    return btn.parentElement;
+  }
   function resolveBattle() {
     if (Date.now() - _battleAt < BATTLE_COOLDOWN_MS) return false;
     if (actionThrottled()) {
@@ -193,25 +211,31 @@ const ZSProvider = (() => {
     }
     _throttleLogged = false;
     let commitA = null;
-    for (const b of document.querySelectorAll("button")) {
+    for (const b of document.querySelectorAll(VOTE_BTN)) {
       if (pressable(b) && titled(b, CONT_A_RE)) { commitA = b; break; }
+    }
+    if (!commitA) {
+      // Older layouts carry no data-perf-target marker on the vote buttons.
+      for (const b of document.querySelectorAll("button")) {
+        if (pressable(b) && titled(b, CONT_A_RE)) { commitA = b; break; }
+      }
     }
     if (!commitA) { _skipClicks = 0; return false; } // no comparison on screen
     // Skip is looked for on the battle bar itself (the partner of "Continuer
     // avec A"), not page-wide: a cookie banner or product tour also ships an
-    // "Ignorer", and clicking that would do nothing for the battle. Two levels
-    // up is enough for the current markup; a scope with many buttons is the page,
-    // not the bar, so the search stops there.
+    // "Ignorer", and clicking that would do nothing for the battle. One level up
+    // covers a bar whose skip control sits in the wrapping row; a scope with too
+    // many buttons is the page, not the bar, so the search stops there.
     let skip = null;
-    const parent = commitA.parentElement;
-    for (const scope of [parent, parent && parent.parentElement]) {
-      if (!scope) continue;
-      const btns = [...scope.querySelectorAll("button")];
-      if (btns.length > 8) break;
+    let scope = barOf(commitA);
+    for (let i = 0; i < 2 && scope && !skip; i++, scope = scope.parentElement) {
+      const btns = [...scope.querySelectorAll("button, a[role='button']")];
+      if (btns.length > 12) break;
       for (const b of btns) {
-        if (b !== commitA && pressable(b) && titled(b, SKIP_RE)) { skip = b; break; }
+        if (b === commitA || !pressable(b) || !titled(b, SKIP_RE)) continue;
+        if (b.matches && b.matches(VOTE_BTN)) continue; // never one of the candidates
+        skip = b; break;
       }
-      if (skip) break;
     }
     const target = skip && _skipClicks < MAX_SKIPS_PER_BATTLE ? skip : commitA;
     _battleAt = Date.now();

@@ -92,7 +92,18 @@ ok("resolveBattle prefers skip then falls back to committing A",
   src.includes("const target = skip && _skipClicks < MAX_SKIPS_PER_BATTLE ? skip : commitA;"));
 ok("skip retries are capped", src.includes("const MAX_SKIPS_PER_BATTLE = 2;"));
 ok("skip is searched on the battle bar, not page-wide",
-  src.includes("for (const scope of [parent, parent && parent.parentElement])"));
+  src.includes("let scope = barOf(commitA);") && src.includes("if (btns.length > 12) break;"));
+ok("the battle bar is found by its vote buttons, not by copy",
+  src.includes('const VOTE_BTN = \'button[data-perf-target="vote"]\';') && src.includes("function barOf(btn)"));
+ok("skip never targets one of the two candidates",
+  src.includes("if (b.matches && b.matches(VOTE_BTN)) continue;"));
+
+let contARe = null;
+try { contARe = eval(src.match(/const CONT_A_RE = (\/[^\n]*?\/i);/)[1]); } catch {}
+ok("CONT_A_RE is defined", !!contARe);
+ok("CONT_A_RE matches the id-ID bar 'Lanjutkan dengan A'", !!contARe && contARe.test("Lanjutkan dengan A"));
+ok("CONT_A_RE matches the legacy 'Continuer avec A'", !!contARe && contARe.test("Continuer avec A"));
+ok("CONT_A_RE does not match candidate B", !!contARe && !contARe.test("Lanjutkan dengan B"));
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
