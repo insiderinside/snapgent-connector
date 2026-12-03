@@ -77,5 +77,22 @@ ok("each attempt is logged with its method",
 ok("disabled role=button state (data-disabled) is respected",
   /b\.getAttribute\("data-disabled"\) !== "true"/.test(src));
 
+// ── 7. A/B comparison is dismissed with the skip control ────────────────
+// Report 2026-12-03: "kalau ada 2 response suruh milih A atau B, auto klik
+// lewati". Skip is clicked first; committing A stays the fallback because a
+// throttled skip returns "Failed to skip battle".
+let skipRe = null;
+try { skipRe = eval(src.match(/const SKIP_RE = (\/[^\n]*?\/i);/)[1]); } catch {}
+ok("SKIP_RE is defined", !!skipRe);
+ok("SKIP_RE matches 'Lewati'", !!skipRe && skipRe.test("Lewati"));
+ok("SKIP_RE matches 'Ignorer'", !!skipRe && skipRe.test("Ignorer"));
+ok("SKIP_RE matches 'Skip'", !!skipRe && skipRe.test("Skip"));
+ok("SKIP_RE rejects a longer unrelated label", !!skipRe && !skipRe.test("Ignorer la visite"));
+ok("resolveBattle prefers skip then falls back to committing A",
+  src.includes("const target = skip && _skipClicks < MAX_SKIPS_PER_BATTLE ? skip : commitA;"));
+ok("skip retries are capped", src.includes("const MAX_SKIPS_PER_BATTLE = 2;"));
+ok("skip is searched on the battle bar, not page-wide",
+  src.includes("for (const scope of [parent, parent && parent.parentElement])"));
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

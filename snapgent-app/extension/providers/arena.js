@@ -144,13 +144,19 @@ const ZSProvider = (() => {
   // ── A/B "battle" resolution ───────────────────────────────────────────────
   // Arena periodically turns a reply into an A/B comparison: TWO candidates
   // stream side by side with "Continuer avec A / Ignorer / Continuer avec B"
-  // controls. We always commit candidate A ("Continuer avec A"): the chosen reply
-  // then lands in the message <ol> as a normal turn, and the rest of the loop
-  // parses it with zero special-casing (chip / masking just work).
-  // We do NOT use "Ignorer" (skip): skip is a flaky, heavily rate-limited backend
-  // call ("Too many requests" → "Failed to skip battle") that stalled the loop.
-  // Exact label match only, so a control that merely contains the words isn't hit.
+  // controls. The user asked for the comparison to be dismissed with the skip
+  // control ("Ignorer" / "Lewati" / "Skip") rather than silently voting for A, so
+  // skip is clicked first and committing A is only the fallback. Skip is a
+  // heavily rate-limited backend call ("Too many requests" → "Failed to skip
+  // battle"), hence MAX_SKIPS_PER_BATTLE: after two failed attempts the battle is
+  // committed with "Continuer avec A" instead of looping on a throttled call.
+  // Either way the chosen reply lands in the message <ol> as a normal turn, and
+  // the rest of the loop parses it with zero special-casing (chip / masking just
+  // work). Exact label match only, so a control that merely contains the words
+  // isn't hit.
   const CONT_A_RE = /^\s*(continuer avec a|continue with a)\s*$/i;
+  const SKIP_RE = /^\s*(skip|ignorer|lewati|passer|überspringen|omitir|saltar|pular|salta|verwerfen)\s*$/i;
+  const MAX_SKIPS_PER_BATTLE = 2;
   // Any committing click is a backend call that can be throttled. enforceComposer
   // runs this every sweep (mutations + the 1.5s tick), so we (1) click at most
   // once per BATTLE_COOLDOWN_MS and (2) never click while a throttle toast shows:
@@ -159,13 +165,23 @@ const ZSProvider = (() => {
   const THROTTLE_RE =
     /too many requests|trop de requ[êe]tes|rate.?limit|failed to (skip|continue|vote)|impossible/i;
   const BATTLE_COOLDOWN_MS = 6000;
-  let _battleAt = 0, _battleClicks = 0, _throttleLogged = false;
+  let _battleAt = 0, _battleClicks = 0, _skipClicks = 0, _throttleLogged = false;
   function actionThrottled() {
     for (const el of document.querySelectorAll(S.errorSurfaces)) {
       if (el.offsetParent === null) continue;
       if (THROTTLE_RE.test(el.innerText || "")) return true;
     }
     return false;
+  }
+  // A control the user could actually press (React keeps disabled buttons in the
+  // bar while the backend call is in flight, so the checks matter).
+  function pressable(b) {
+    if (!b || b.offsetParent === null) return false;
+    if (b.disabled || b.getAttribute("aria-disabled") === "true") return false;
+    return true;
+  }
+  function titled(b, re) {
+    return re.test((b.textContent || "").trim()) || re.test(ariaOf(b));
   }
   function resolveBattle() {
     if (Date.now() - _battleAt < BATTLE_COOLDOWN_MS) return false;
@@ -176,18 +192,35 @@ const ZSProvider = (() => {
       return false;
     }
     _throttleLogged = false;
+    let commitA = null;
     for (const b of document.querySelectorAll("button")) {
-      if (b.offsetParent === null) continue;
-      if (b.disabled || b.getAttribute("aria-disabled") === "true") continue;
-      if (CONT_A_RE.test(b.textContent || "") || CONT_A_RE.test(ariaOf(b))) {
-        _battleAt = Date.now();
-        _battleClicks++;
-        diag("arena.battle_pick_a", { n: _battleClicks, label: (b.textContent || "").trim().slice(0, 24) });
-        try { b.click(); } catch {}
-        return true;
-      }
+      if (pressable(b) && titled(b, CONT_A_RE)) { commitA = b; break; }
     }
-    return false;
+    if (!commitA) { _skipClicks = 0; return false; } // no comparison on screen
+    // Skip is looked for on the battle bar itself (the partner of "Continuer
+    // avec A"), not page-wide: a cookie banner or product tour also ships an
+    // "Ignorer", and clicking that would do nothing for the battle. Two levels
+    // up is enough for the current markup; a scope with many buttons is the page,
+    // not the bar, so the search stops there.
+    let skip = null;
+    const parent = commitA.parentElement;
+    for (const scope of [parent, parent && parent.parentElement]) {
+      if (!scope) continue;
+      const btns = [...scope.querySelectorAll("button")];
+      if (btns.length > 8) break;
+      for (const b of btns) {
+        if (b !== commitA && pressable(b) && titled(b, SKIP_RE)) { skip = b; break; }
+      }
+      if (skip) break;
+    }
+    const target = skip && _skipClicks < MAX_SKIPS_PER_BATTLE ? skip : commitA;
+    _battleAt = Date.now();
+    _battleClicks++;
+    if (target === skip) _skipClicks++;
+    else _skipClicks = 0;
+    diag(target === skip ? "arena.battle_skip" : "arena.battle_pick_a", { n: _battleClicks, label: (target.textContent || "").trim().slice(0, 24) });
+    try { target.click(); } catch {}
+    return true;
   }
 
   // Walk the tree skipping the core's chip (and any extra excluded subtree).
@@ -787,9 +820,9 @@ const ZSProvider = (() => {
 
   // No model/tier to enforce (Direct/Max + model picker left to the user); the
   // only requirement is a supported chat mode (Direct or Agent). Also resolve any
-  // A/B battle the instant its "Continuer avec A" button appears (this runs every
-  // sweep), so the comparison commits to candidate A and the loop reads a single
-  // normal reply.
+  // A/B battle as soon as its controls appear (this runs every sweep): the skip
+  // control is clicked when it is there, "Continuer avec A" commits as fallback,
+  // and either way the loop reads a single normal reply.
   function enforceComposer() {
     resolveBattle();
     return { ready: isSupportedMode() };
