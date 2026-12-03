@@ -10,6 +10,11 @@
 /* ── status bar (anchored above the composer; left/top/width set inline) ──── */
 #zs-bar {
   position: fixed;
+  /* Gemini mounts the bar INSIDE .input-area-container, which the site styles
+     with pointer-events:none (measured live 2026-11-25: bar computed pe=none and
+     elementFromPoint over Start hit Gemini's input-container). The bar is our own
+     interactive UI, so restore hit-testing here even under such an ancestor. */
+  pointer-events: auto;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -1209,17 +1214,9 @@ html.zs-site-gemini body:not(.dark-theme) user-query .zs-chip.result {
 }
 html.zs-site-gemini body:not(.dark-theme) .zs-chip.open .zs-chip-body { border-top-color: #dde3ea; }
 html.zs-site-gemini body:not(.dark-theme) .zs-chip-body pre { color: #1f1f1f; }
-/* The floating "⚠ unstable" pill is drawn by the bar (core/overlay.css, amber).
-   Inside Gemini it must not re-introduce the yellow the user rejected, so it
-   rides the same tonal surface. More specific than the id-only rule there. */
-html.zs-site-gemini #zs-unstable {
-  background: #1e1f20; border: 1px solid #2c2e30; color: #c4c7c5;
-  font-family: "Google Sans Flex", "Google Sans", Roboto, "Helvetica Neue", Arial, sans-serif;
-}
-html.zs-site-gemini #zs-unstable:hover { background: #26282a; border-color: #3c4043; }
-html.zs-site-gemini body:not(.dark-theme) #zs-unstable {
-  background: #f0f4f9; border-color: #dde3ea; color: #444746;
-}
+/* Gemini no longer renders the "⚠ unstable" pill (the provider stopped
+   declaring unstableWarning), so the tonal overrides that existed only to
+   de-yellow it inside Gemini are gone with it. */
 
 /* Injected RESULT → sit in the user's blue bubble.
    ChatGPT delivers the tool feedback AS a user message, so hiding it and
@@ -1651,28 +1648,42 @@ html.zs-site-chatgpt.dark .zs-chip:not(.result).err { border-color: rgba(239, 68
    readable without the giant holes between tool calls. */
 html.zs-site-gemini .conversation-container { align-items: stretch !important; }
 
-/* Agent side. */
+/* Agent side. Content-sized, not column-sized: a 40-character label stretched
+   across 911px left its chevron ~700px away from the text, which is the other
+   half of the "kurang rapih" in the 23 Nov screenshot. 620px keeps a long tool
+   path readable while the whole card still hugs its own content.
+   The left/right margin is the MEASURED inset of Gemini's readable column
+   (--zs-gem-col-*): on a wide window the reply markdown is capped and centered
+   inside the turn, so a card pinned at the turn edge floats far outside the
+   text the user reads. The provider publishes the inset; 0px (the common case,
+   where the column already fills the turn) leaves the old geometry untouched. */
 html.zs-site-gemini model-response .zs-chip {
-  width: 100% !important;
-  max-width: 100% !important;
-  margin: 6px 0 0 0 !important;
+  width: fit-content !important;
+  max-width: min(100%, 620px) !important;
+  margin: 6px var(--zs-gem-col-r, 0px) 0 var(--zs-gem-col-l, 0px) !important;
 }
-html.zs-site-gemini model-response > div:has(message-content.zs-cmd-mask) {
+html.zs-site-gemini model-response > div:has(message-content.zs-cmd-mask),
+html.zs-site-gemini model-response > div:has(message-content.zs-cmd-mask-only) {
   display: none !important;
 }
 
-/* Our system turns (bootstrap / reminder): full turn width, left like before. */
+/* Our system turns (bootstrap / reminder): full turn width, left like before.
+   The horizontal padding is Gemini's own readable-column inset (measured by the
+   provider, see --zs-gem-col-*), so a system card and a result pill both stop
+   where the reply text stops instead of hugging the window edge. box-sizing is
+   pinned because width:100% + padding would otherwise overflow. */
 html.zs-site-gemini user-query:has(.zs-chip) {
   width: 100% !important;
   max-width: 100% !important;
   margin: 0 !important;
-  padding: 0 !important;
+  padding: 0 var(--zs-gem-col-r, 0px) 0 var(--zs-gem-col-l, 0px) !important;
+  box-sizing: border-box !important;
   min-height: 0 !important;
   justify-content: flex-start !important;
 }
 html.zs-site-gemini user-query:has(.zs-chip) .zs-chip {
-  width: 100% !important;
-  max-width: 100% !important;
+  width: fit-content !important;
+  max-width: min(100%, 620px) !important;
   margin: 6px 0 0 0 !important;
 }
 
@@ -1749,7 +1760,40 @@ html.zs-site-gemini user-query:has(.zs-chip) .luminous-expand-fade,
 html.zs-site-gemini user-query:has(.zs-chip) button:has(> .luminous-toggle-pill) {
   display: none !important;
 }
-html.zs-site-gemini infinite-scroller.chat-history { row-gap: 10px !important; }
+/* Compact rhythm for chip turns (2026-11-23, measured live on CDP 9231).
+   The screenshot the user sent still read "kurang rapih" because a masked turn
+   left two holes nobody could explain from the CSS alone:
+     - `div.luminous-actions-container` (the copy/edit toolbar belonging to the
+       user bubble) stays rendered underneath a masked prompt: the turn measured
+       112px while its bubble was 60px, actions row 36px tall at top 44 - the
+       extra 52px is exactly the gap that made a tool call and its result look
+       unrelated.
+     - the bubble kept Gemini's 20px/28px padding plus a 52px left inset for
+       text that no longer exists, so the result pill floated far from its row.
+   Both are decorations of a prompt nobody can read, so they go away only on
+   turns that carry a chip; a prompt typed by the user keeps toolbar, padding
+   and full width. */
+html.zs-site-gemini user-query:has(.zs-chip) .luminous-actions-container,
+html.zs-site-gemini model-response:has(.zs-chip) .luminous-actions-container {
+  display: none !important;
+}
+html.zs-site-gemini user-query:has(.zs-chip) :is(user-query-content, .user-query-container) {
+  min-height: 0 !important;
+  height: auto !important;
+}
+html.zs-site-gemini user-query:has(.zs-chip) .query-content {
+  padding-left: 0 !important;
+  margin-right: 0 !important;
+}
+html.zs-site-gemini user-query:has(.zs-chip) .user-query-bubble-with-background {
+  padding: 10px 18px !important;
+}
+/* One tool loop reads as one block: 6px between the cards of a chip exchange
+   instead of Gemini's 52px history gap. */
+html.zs-site-gemini .conversation-container:has(.zs-chip) { row-gap: 6px !important; }
+/* Scoped to a chat that actually carries a chip: an unscoped rule tightened the
+   turn spacing of every Gemini conversation. */
+html.zs-site-gemini infinite-scroller.chat-history:has(.zs-chip) { row-gap: 10px !important; }
 /* Stray "⧉ …" row between cards: the masked code wrapper's header (copy +
    overflow) can sit one level deeper than the direct child the rule above
    targets after Gemini re-renders. Hide any masked wrapper that carries the

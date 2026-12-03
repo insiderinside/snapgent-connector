@@ -26,6 +26,15 @@
 // test keeps it that way.
 const fs = require("fs");
 const readSource = (rel) => fs.readFileSync(rel, "utf8").replace(/\r\n/g, "\n");
+const vm = require("vm");
+// core/config.js is an IIFE that assigns `const ZS`. Evaluate it for real so the
+// detection checks below exercise the shipped signature, not a copy of it.
+function loadCoreZS() {
+  const context = vm.createContext({
+    console, window: {}, document: {}, navigator: {}, setTimeout, clearTimeout,
+  });
+  return vm.runInContext(`${readSource(__dirname + "/core/config.js")}\n;ZS;`, context);
+}
 // Optional argv[2] lets the mutation check run the SAME test against an older
 // copy of the provider (it must fail there).
 const TARGET = process.argv[2] || __dirname + "/providers/gemini.js";
@@ -43,14 +52,36 @@ class StubEvent {
 // detachedAlways: the editor stays detached (no usable composer at all).
 function makeEnv(opts) {
   const o = opts || {};
+  // Quill's composer DOM, modelled literally: one <p> per hard line, a <br> per
+  // soft break, and NONE of them contributes "\n" to textContent. The provider
+  // derives the message's line structure from this DOM, so a stub that only
+  // stores a string cannot tell a preserved line break from a dropped one.
+  const paras = [{ lines: [""] }];
+  const cur = () => paras[paras.length - 1];
+  const resetParas = () => { paras.length = 0; paras.push({ lines: [""] }); };
+  const setFromString = (s) => {
+    const lines = String(s).split("\n");
+    paras.length = 0;
+    paras.push({ lines });
+  };
+  const textNow = () => paras.map((p) => p.lines.join("")).join("");
   const state = {
-    buffer: "",
     sent: 0,
     focusCalls: 0,
     focusAllowed: o.focusAfter === undefined,
     selectAllPending: false,
     connected: !o.detachedAlways,
   };
+  // What editor.textContent reads (no newlines) - kept as `buffer` so the older
+  // assertions keep meaning the same thing.
+  Object.defineProperty(state, "buffer", {
+    get: () => textNow(),
+    set: (v) => setFromString(String(v)),
+  });
+  // The reconstructed line array, for asserting that formatting survived.
+  Object.defineProperty(state, "lines", {
+    get: () => paras.flatMap((p) => p.lines),
+  });
   if (typeof o.focusAfter === "number") setTimeout(() => { state.focusAllowed = true; }, o.focusAfter);
   if (typeof o.remountAfter === "number") {
     state.connected = false;
@@ -70,8 +101,20 @@ function makeEnv(opts) {
     attrs: { contenteditable: "true" },
     offsetParent: {},
     get isConnected() { return state.connected; },
-    get textContent() { return state.buffer; },
-    set textContent(v) { state.buffer = String(v); },
+    get textContent() { return textNow(); },
+    set textContent(v) { setFromString(String(v)); },
+    // <p> blocks with text nodes and <br> separators, exactly like .ql-editor.
+    get childNodes() {
+      return paras.map((p) => {
+        const kids = [];
+        p.lines.forEach((ln, i) => {
+          if (i) kids.push({ nodeType: 1, tagName: "BR", childNodes: [] });
+          if (ln) kids.push({ nodeType: 3, nodeValue: ln });
+          else if (!i) kids.push({ nodeType: 1, tagName: "BR", childNodes: [] });
+        });
+        return { nodeType: 1, tagName: "P", childNodes: kids };
+      });
+    },
     getAttribute(n) { return n in this.attrs ? this.attrs[n] : null; },
     setAttribute(n, v) { this.attrs[n] = String(v); },
     closest() { return null; },
@@ -113,7 +156,7 @@ function makeEnv(opts) {
   const inputArea = {
     querySelector() { return null; }, // no pending attachment preview
     querySelectorAll(sel) {
-      if (sel !== "button") return [];
+      if (sel !== "button" || o.noSendButton) return [];
       return state.buffer.trim() ? [sendBtn] : [];
     },
   };
@@ -139,11 +182,18 @@ function makeEnv(opts) {
       // dropSpaces reproduces a write that silently loses its spaces: the
       // characters are mostly there, so a whitespace-insensitive comparison
       // would call it complete and send a mangled prompt.
-      state.buffer += o.dropSpaces ? String(val).replace(/ /g, "") : String(val);
+      const v = o.dropSpaces ? String(val).replace(/ /g, "") : String(val);
+      cur().lines[cur().lines.length - 1] += v;
     } else if (cmd === "insertLineBreak") {
       // Quill turns this into a soft <br>: a line break in the message, but no
-      // "\n" in textContent.
-      state.buffer += "\n";
+      // "\n" in textContent. Live Gemini/Chrome can also insert a literal "\n"
+      // inside the <p> text node instead of <br> (measured live 2026-11-26).
+      // dropLineBreaks reproduces the failure the owner found - execCommand
+      // reporting true while the break never lands.
+      if (!o.dropLineBreaks) {
+        if (o.textNodeNewlines) cur().lines[cur().lines.length - 1] += "\n";
+        else cur().lines.push("");
+      }
     }
     return true;
   };
@@ -225,8 +275,32 @@ async function main() {
     ok(env.state.sent === 1, "send button was clicked once", env.state.sent);
     ok(/line one/.test(env.state.buffer) && /line three/.test(env.state.buffer),
       "every line reached the composer", env.state.buffer);
+    ok(env.state.lines.join("|") === "line one|line two|line three",
+      "the line structure survived (3 lines)", env.state.lines);
     ok(!env.diags.some((d) => d.name === "send.insertMiss"),
       "no false insertMiss on soft breaks", env.diags.map((d) => d.name));
+  }
+
+  console.log("\n# multi-line text (Quill text-node newlines)");
+  {
+    const env = makeEnv({ textNodeNewlines: true });
+    const ret = await env.ZS.typeAndSend("line one\nline two\nline three", []);
+    ok(ret === true, "typeAndSend reports success on text-node \\n", ret);
+    ok(env.state.sent === 1, "send button was clicked once", env.state.sent);
+    ok(!env.diags.some((d) => d.name === "send.insertMiss"),
+      "no false insertMiss on text-node \\n", env.diags.map((d) => d.name));
+  }
+
+  console.log("\n# send.retype uses editorHolds on multi-line (no false retype)");
+  {
+    const env = makeEnv({ noSendButton: true });
+    // Even if the send button never renders, a multi-line message whose line
+    // structure already matches must NOT trigger send.retype (previously
+    // `editorText() !== text` always retyped multi-line messages).
+    const ret = await env.ZS.typeAndSend("line one\nline two", []);
+    ok(ret === true, "typeAndSend falls back to Enter when send button stays absent", ret);
+    ok(!env.diags.some((d) => d.name === "send.retype"),
+      "no false send.retype when editorHolds(ed, text) is true", env.diags.map((d) => d.name));
   }
 
   // ── 5. no usable composer at all → report, never a phantom send ──────────
@@ -253,6 +327,23 @@ async function main() {
     const ret = await env.ZS.typeAndSend("read file", []);
     ok(ret === false, "typeAndSend returns strict false", ret);
     ok(env.state.sent === 0, "nothing was sent", env.state.sent);
+  }
+
+  // ── 6b. a write that loses a LINE BREAK is not "complete" either ─────────
+  // execCommand reports true even when insertLineBreak inserts nothing, and
+  // Quill's textContent carries no "\n", so a comparison that strips line breaks
+  // accepts "line oneline two" as the requested "line one\nline two" and sends a
+  // message with its formatting lost (owner review 2026-11-25).
+  console.log("\n# write losing a line break");
+  {
+    const env = makeEnv({ dropLineBreaks: true });
+    const ret = await env.ZS.typeAndSend("line one\nline two", []);
+    ok(env.state.buffer === "line oneline two", "the stub really glued the lines", env.state.buffer);
+    ok(env.state.lines.length === 1, "one line reached the composer instead of two", env.state.lines);
+    ok(ret === false, "typeAndSend returns strict false", ret);
+    ok(env.state.sent === 0, "a message with lost formatting is never sent", env.state.sent);
+    ok(env.diags.some((d) => d.name === "send.insertMiss"),
+      "the miss is diagnosable", env.diags.map((d) => d.name));
   }
 
   // ── 7. injected result turn: chip goes INSIDE the user bubble ────────────
@@ -331,9 +422,36 @@ async function main() {
 
     // Our own system turn must NOT be redirected: hiding only its text line
     // would leave the giant CONTEXT prompt bubble visible.
-    const sysTurn = buildTurn("CONTEXT: you are snapgentV3 in Gemini. …");
+    const coreZS = loadCoreZS();
+    {
+      // The signature only fires at the START of a turn. An ordinary message that
+      // merely quotes the prompt must stay an ordinary turn - matching it anywhere
+      // hid that message as if the whole conversation were a Snapgent session.
+      ok(coreZS.isSysPromptText("CONTEXT: snapgentV3 is a browser extension that sends your plain-text JSON commands…"),
+        "the real bootstrap prompt is recognised", true);
+      ok(coreZS.isSysPromptText("⟦ZS-SYS⟧\nCONTEXT: snapgentV3 is a browser extension…"),
+        "a marked bootstrap prompt is still recognised", true);
+      // The second bootstrap shape core/mcp produces for a session that starts
+      // without a target server.
+      ok(coreZS.isSysPromptText("CONTEXT: the user has installed a browser extension called snapgentV3 in their own browser. Here is how it works, so you can use it on their behalf:"),
+        "the no-target bootstrap prompt is recognised too", true);
+      ok(coreZS.isSysPromptText("Please review this prompt: CONTEXT: you are snapgentV3 in Gemini.") === false,
+        "a message that only quotes the prompt is not a Snapgent turn", false);
+      // The signature must be the prompt's own opening words, not "CONTEXT:" plus
+      // any wording that mentions the extension: this user sentence was still
+      // classified as a system turn by the previous [^\n]{0,100} pattern and got
+      // hidden across providers (owner review 2026-11-25).
+      ok(coreZS.isSysPromptText("CONTEXT: I am discussing the snapgentV3 extension, not sending its prompt.") === false,
+        "a CONTEXT sentence merely mentioning snapgentV3 is not a Snapgent turn", false);
+      ok(coreZS.isSysPromptText("CONTEXT: snapgentV3 is broken on this page, can you look?") === false,
+        "a CONTEXT sentence opening with the app name is not a Snapgent turn", false);
+    }
+    // The fixture is a REAL bootstrap turn - the two prefixes the extension
+    // actually sends. "CONTEXT: you are snapgentV3 in Gemini." is not one of
+    // them (and must not be treated as one, see the assertions above).
+    const sysTurn = buildTurn("CONTEXT: snapgentV3 is a browser extension that sends your plain-text JSON commands…");
     const prevGlobal = global.ZS;
-    global.ZS = { isSysPromptText: (t) => /CONTEXT:[^\n]{0,100}snapgentV3/i.test(t) };
+    global.ZS = { isSysPromptText: coreZS.isSysPromptText };
     const sysAnchor = env.ZS.chipAnchor(sysTurn);
     const sysHide = env.ZS.injectedHideNode(sysTurn);
     global.ZS = prevGlobal;
@@ -344,6 +462,140 @@ async function main() {
     // turn-level sticker + whole-turn mask (the reported behaviour).
     ok(env.ZS.chipAnchor(buildTurn("plain user text")) !== null,
       "ordinary user turn is unaffected by the sys guard", true);
+
+    // Trailing <br> inside a non-empty <p> is a contenteditable sentinel, not a
+    // second blank line, whereas <p>line one<br><br></p> is two lines.
+    const trailingBrP = {
+      nodeType: 1,
+      tagName: "P",
+      childNodes: [{ nodeType: 3, nodeValue: "line one" }, { nodeType: 1, tagName: "BR", childNodes: [] }],
+    };
+    const doubleBrP = {
+      nodeType: 1,
+      tagName: "P",
+      childNodes: [
+        { nodeType: 3, nodeValue: "line one" },
+        { nodeType: 1, tagName: "BR", childNodes: [] },
+        { nodeType: 1, tagName: "BR", childNodes: [] },
+      ],
+    };
+    const edTrailing = { childNodes: [trailingBrP] };
+    const edDouble = { childNodes: [doubleBrP] };
+    const trailingCheck = new Function(
+      "document", "window", "MouseEvent", "KeyboardEvent", "InputEvent", "Event",
+      src.replace("publishChipColumn,", "publishChipColumn, editorHolds, composerLines,") + "\n;return ZSProvider;"
+    )(
+      { hidden: false, querySelector: () => null, querySelectorAll: () => [] },
+      {}, StubEvent, StubEvent, StubEvent, StubEvent
+    );
+    ok(trailingCheck.editorHolds(edTrailing, "line one") === true,
+      "single trailing <br> in <p> matches single-line text", trailingCheck.composerLines(edTrailing));
+    ok(trailingCheck.editorHolds(edDouble, "line one\n") === true,
+      "double trailing <br> in <p> preserves trailing blank line", trailingCheck.composerLines(edDouble));
+
+    // In-flow bar lives inside host containers that set pointer-events: none.
+    const overlayCss = readSource(__dirname + "/overlay.css");
+    ok(/#zs-bar\s*\{[^}]*pointer-events:\s*auto\s*;/s.test(overlayCss),
+      "#zs-bar explicitly sets pointer-events: auto in overlay.css", true);
+
+    // ── 8. Mixed prose + command reply must keep prose visible ─────────────
+    ok(/model-response\s*>\s*div:has\(message-content\.zs-cmd-mask-only\)/.test(overlayCss),
+      "overlay.css only hides Gemini message-content wrapper for zs-cmd-mask-only", true);
+
+    const domEl = (tag, cls, kids = []) => {
+      const e = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        _cls: new Set(String(cls || "").split(/\s+/).filter(Boolean)),
+        childNodes: [],
+        children: [],
+        parentElement: null,
+        closest(sel) {
+          for (let cur = this; cur; cur = cur.parentElement) {
+            if (cur.matches(sel)) return cur;
+          }
+          return null;
+        },
+        matches(sel) {
+          return sel.split(",").map((s) => s.trim()).some((part) => {
+            if (part.startsWith(".")) return this._cls.has(part.slice(1));
+            return this.tagName === part.toUpperCase();
+          });
+        },
+        querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+        querySelectorAll(sel) {
+          const out = [];
+          const walk = (n) => {
+            for (const c of n.children || []) {
+              if (c.matches(sel)) out.push(c);
+              walk(c);
+            }
+          };
+          walk(this);
+          return out;
+        },
+        get textContent() {
+          return this.childNodes.map((c) => c.nodeType === 3 ? c.nodeValue : c.textContent).join("");
+        },
+      };
+      e.classList = {
+        add: (...cs) => cs.forEach((c) => e._cls.add(c)),
+        remove: (...cs) => cs.forEach((c) => e._cls.delete(c)),
+        contains: (c) => e._cls.has(c),
+      };
+      for (const k of kids) {
+        if (typeof k === "string") {
+          e.childNodes.push({ nodeType: 3, nodeValue: k, parentElement: e });
+        } else {
+          k.parentElement = e;
+          e.childNodes.push(k);
+          e.children.push(k);
+        }
+      }
+      return e;
+    };
+
+    const makeReplyItem = (mcKids) => {
+      const mc = domEl("message-content", "", mcKids);
+      const item = domEl("model-response", "", [domEl("div", "", [mc])]);
+      return { item, mc };
+    };
+
+    // Case A: command-only <code-block> → gets both zs-cmd-mask and zs-cmd-mask-only
+    {
+      const cb = domEl("code-block", "", ['{"tool":"list_dir","args":{"path":"."}}']);
+      const { item, mc } = makeReplyItem([domEl("div", "markdown", [cb])]);
+      env.ZS.findToolBlockSpot(item);
+      ok(cb.classList.contains("zs-tool-hide"), "command-only code-block is hidden", true);
+      ok(mc.classList.contains("zs-cmd-mask"), "command-only mc gets zs-cmd-mask", true);
+      ok(mc.classList.contains("zs-cmd-mask-only"), "command-only mc gets zs-cmd-mask-only", true);
+    }
+
+    // Case B: prose / "Pilih A atau B?" + <code-block> command → keeps prose visible
+    {
+      const p = domEl("p", "", ["Pilih A atau B sebelum lanjut?"]);
+      const cb = domEl("code-block", "", ['{"tool":"read_file","args":{"path":"a.txt"}}']);
+      const md = domEl("div", "markdown", [p, cb]);
+      const { item, mc } = makeReplyItem([md]);
+      env.ZS.findToolBlockSpot(item);
+      ok(cb.classList.contains("zs-tool-hide"), "mixed reply hides only code-block", true);
+      ok(!p.classList.contains("zs-tool-hide"), "mixed reply prose paragraph stays visible", true);
+      ok(!md.classList.contains("zs-tool-hide"), "mixed reply .markdown stays visible", true);
+      ok(!mc.classList.contains("zs-cmd-mask-only"), "mixed reply does NOT get zs-cmd-mask-only", true);
+    }
+
+    // Case C: inline command <p> inside .markdown alongside prose <p> → .markdown is not hidden
+    {
+      const pText = domEl("p", "", ["Pilih A atau B?"]);
+      const pCmd = domEl("p", "", ['{"tool":"read_file","args":{"path":"a.txt"}}']);
+      const md = domEl("div", "markdown", [pText, pCmd]);
+      const { item, mc } = makeReplyItem([md]);
+      env.ZS.findToolBlockSpot(item);
+      ok(pCmd.classList.contains("zs-tool-hide"), "standalone inline command <p> is hidden", true);
+      ok(!pText.classList.contains("zs-tool-hide"), "prose <p> beside inline command stays visible", true);
+      ok(!md.classList.contains("zs-tool-hide"), ".markdown wrapper is never hidden as a whole", true);
+      ok(!mc.classList.contains("zs-cmd-mask-only"), "inline mixed reply does NOT get zs-cmd-mask-only", true);
+    }
   }
 
   console.log(failures ? `\nFAILED (${failures})` : "\nall Gemini send checks passed");
