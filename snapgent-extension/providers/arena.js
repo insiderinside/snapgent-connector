@@ -48,7 +48,10 @@ const ZSProvider = (() => {
     carousel: '[role="region"][aria-roledescription="carousel"]',
     slide: '[aria-roledescription="slide"]',
     codeWrap: "div.not-prose",     // fenced-code wrapper inside .prose
-    sendAria: /send|envoyer/i,
+    // Anchored so sidebar items such as "Send feedback" / "Send invite" can
+    // never be mistaken for the composer submit (a page-wide `type="submit"`
+    // fallback still catches an unlabelled submit button).
+    sendAria: /^\s*(send(\s+(message|prompt|chat))?|envoyer(\s+le\s+message)?|kirim(\s+pesan)?)\s*$/i,
     stopAria: /stop generation|arr[êe]ter/i,
     errorSurfaces:
       '[role="alert"],[class*="toast"],[class*="error"],[class*="alert"],[data-sonner-toast]',
@@ -333,8 +336,30 @@ const ZSProvider = (() => {
   // ── Action button (send / stop) ───────────────────────────────────────────
   const ariaOf = (b) => b.getAttribute("aria-label") || "";
   const allButtons = () => [...document.querySelectorAll("button")];
-  const sendButton = () =>
-    allButtons().find((b) => (S.sendAria.test(ariaOf(b)) || b.getAttribute("type") === "submit") && b.offsetParent !== null) || null;
+  // A rendered button can have offsetParent === null (position: fixed composer
+  // bars, transformed ancestors), which used to make sendButton() vanish on the
+  // modern layout - the click path then silently did nothing and the user had to
+  // press Send by hand. Treat a positive box as visible too.
+  const isVisible = (b) => {
+    if (!b) return false;
+    if (b.offsetParent !== null) return true;
+    const r = b.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const sendButton = () => {
+    const ed = getEditor();
+    const scope = (ed && (ed.closest("form") || ed.parentElement)) || document;
+    const pick = (root) =>
+      [...root.querySelectorAll('button,[role="button"]')].find(
+        (b) =>
+          isVisible(b) &&
+          !S.stopAria.test(ariaOf(b)) &&
+          (S.sendAria.test(ariaOf(b)) || b.getAttribute("type") === "submit")
+      ) || null;
+    // Prefer the composer's OWN submit button; only fall back to a page-wide
+    // scan (portals) when the composer scope holds none.
+    return pick(scope) || (scope === document ? null : pick(document));
+  };
   const stopButton = () =>
     allButtons().find((b) => S.stopAria.test(ariaOf(b)) && b.offsetParent !== null) || null;
 
@@ -497,7 +522,9 @@ const ZSProvider = (() => {
     // above). Long window covers a slow second candidate.
     const sendReady = () => {
       const b = sendButton();
-      return !!b && !b.disabled && b.getAttribute("aria-disabled") !== "true";
+      return !!b && !b.disabled &&
+        b.getAttribute("aria-disabled") !== "true" &&
+        b.getAttribute("data-disabled") !== "true";
     };
     const ready1 = await waitFor(sendReady, 60000);
     diag("arena.tas.ready", { ready: ready1 });
@@ -520,16 +547,59 @@ const ZSProvider = (() => {
     // Click and CONFIRM the send took (editor clears the instant Arena accepts
     // it, image AND text paths). Re-click until it clears so a single swallowed
     // click can't strand the message/attachment. No re-attach here.
+    //
+    // A plain `.click()` is not always enough on Arena: the composer is a React
+    // (sometimes Radix) subtree that gates submission on pointer events, and a
+    // disabled/props-driven button swallows the synthetic click silently - the
+    // reported "sometimes it never sends, I have to press Send myself". So each
+    // attempt now (1) clicks with the full pointer sequence, (2) falls back to
+    // Enter AND to the form's requestSubmit(), and (3) confirms the send by the
+    // editor clearing OR the Stop button mounting OR a new turn appearing -
+    // whichever lands first.
+    const clickLikeUser = (b) => {
+      if (!b) return false;
+      try {
+        const r = b.getBoundingClientRect();
+        const init = {
+          bubbles: true, cancelable: true, view: window, button: 0,
+          clientX: r.left + r.width / 2, clientY: r.top + r.height / 2,
+          pointerId: 1, pointerType: "mouse", isPrimary: true,
+        };
+        for (const t of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
+          const Ctor = t.startsWith("pointer") && typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
+          b.dispatchEvent(new Ctor(t, init));
+        }
+      } catch {}
+      try { b.click(); return true; } catch { return false; }
+    };
+    const pressEnter = (el) => {
+      const o = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
+      try { el.focus(); } catch {}
+      try { el.dispatchEvent(new KeyboardEvent("keydown", o)); } catch {}
+      try { el.dispatchEvent(new KeyboardEvent("keypress", o)); } catch {}
+      try { el.dispatchEvent(new KeyboardEvent("keyup", o)); } catch {}
+    };
+    const turnsBefore = assistantCount();
+    const sendAccepted = () =>
+      editorText().trim() === "" || !!stopButton() || assistantCount() > turnsBefore;
     let sent = false;
-    for (let i = 0; i < 6 && !sent; i++) {
-      if (sendReady()) {
-        try { sendButton().click(); } catch {}
-      } else if (!isHardGenerating()) {
-        const o = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
-        editor.dispatchEvent(new KeyboardEvent("keydown", o));
-        editor.dispatchEvent(new KeyboardEvent("keyup", o));
+    for (let i = 0; i < 10 && !sent; i++) {
+      const before = assistantCount();
+      let how = "none";
+      const btn = sendButton();
+      if (sendReady() && btn) { clickLikeUser(btn); how = "click"; }
+      else if (!isHardGenerating()) { pressEnter(getEditor() || editor); how = "enter"; }
+      sent = await waitFor(sendAccepted, 900);
+      if (!sent && how !== "click" && !isHardGenerating()) {
+        // Last-resort native submit: some layouts mount no reachable button but
+        // the composer still lives in a real <form>.
+        const form = (getEditor() || editor).closest && (getEditor() || editor).closest("form");
+        if (form && typeof form.requestSubmit === "function") {
+          try { form.requestSubmit(); how = "requestSubmit"; } catch {}
+          sent = await waitFor(sendAccepted, 900);
+        }
       }
-      sent = await waitFor(() => editorText().trim() === "", 700);
+      diag("arena.tas.attempt", { i, how, sent, editorLen: editorText().length, turns: assistantCount() - before });
     }
     diag("arena.tas.sent", { sent, editorLen: editorText().length, pendingAfterSend: pendingCount() });
   }
