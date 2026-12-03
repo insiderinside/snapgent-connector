@@ -2940,7 +2940,20 @@
         // Fully injected turn (result / sys) → hide what carries the injected
         // text. On a dual-side turn that is only the user bubble, so the
         // model's answer in the same container survives (see injectedHidePart).
-        if (chip.parentElement !== item) item.insertBefore(chip, item.firstChild);
+        // A provider may ALSO supply chipAnchor(item) for these turns: Gemini's
+        // injected result turn IS the user's own message bubble, and the user
+        // asked for the result chip to sit inside that bubble (so it reads as
+        // part of their message) instead of floating above it as a sticker.
+        // Same anchor the non-whole branch uses; default remains the turn root.
+        const anchor = (P.chipAnchor && P.chipAnchor(item)) || item;
+        const wantLast = !!P.chipAppend && anchor === item;
+        const trailRef = wantLast && P.chipTrailRef ? P.chipTrailRef(item) : null;
+        const inPlace = chip.parentElement === anchor &&
+          (wantLast ? chip.nextElementSibling === trailRef : anchor.firstElementChild === chip);
+        if (!inPlace) {
+          if (wantLast) anchor.insertBefore(chip, trailRef);
+          else anchor.insertBefore(chip, anchor.firstChild);
+        }
         hideInjectedWhole(item);
       } else {
         unhideInjectedWhole(item);
@@ -3087,7 +3100,7 @@
       }
 
       // 1. System-prompt bootstrap turn → animated while starting, gear when done.
-      if (txt.includes(ZS.SYS_MARKER)) {
+      if (ZS.isSysPromptText(txt)) {
         const phase = A.starting ? "run" : "sys";
         if (item.dataset.zs !== "sys" || item.dataset.zphase !== phase || chipGone) {
           this.chip(item, { label: "Starting Up", category: "tool", phase, cls: "sys", whole: true });
@@ -5505,6 +5518,7 @@
   function isZsSignalText(txt) {
     if (!txt) return false;
     if (txt.includes(ZS.SYS_MARKER)) return true;
+    if (typeof ZS.isSysPromptText === "function" && ZS.isSysPromptText(txt)) return true;
     // The injected result caption used to be matched only at a line start. But
     // ChatGPT's 2026-11 turn container glues the chip label into the SAME
     // textContent ("list_commands · resultOutput of 'list_commands': …"), so
@@ -5666,7 +5680,7 @@
         continue;
       }
       const txt = P.classifyText(item, ".zs-chip");
-      if (txt.includes(ZS.SYS_MARKER) ||
+      if (ZS.isSysPromptText(txt) ||
           (P.isUserItem(item) && ZSParse.isInjectedFeedback(txt))) {
         hideInjectedWhole(item);
       }
