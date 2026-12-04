@@ -83,7 +83,7 @@
   // AI chat sites snapgentV3 works on. Keep in sync with manifest.json
   // content_scripts and background.js PROVIDER_URLS when adding a provider.
   const AI_SITES = [
-    { name: "DeepSeek", url: "https://chat.deepseek.com/" },
+    // { name: "DeepSeek", url: "https://chat.deepseek.com/" }, // hidden from UI bar (disabled, not deleted)
     { name: "ChatGPT", url: "https://chatgpt.com/" },
     { name: "Claude", url: "https://claude.ai/new" },
     { name: "Gemini", url: "https://gemini.google.com/app" },
@@ -98,6 +98,9 @@
     { name: "Mistral", url: "https://chat.mistral.ai/code" },
   ];
   const TARGET_STORAGE_KEY = "zsSelectedMcpTarget";
+  const DEFAULT_TARGET_ID = "vscode";
+  const normalizeTargetId = (id) =>
+    typeof id === "string" && id && id !== "none" ? id : DEFAULT_TARGET_ID;
   // Collapsed-status preference: the floating status card can be hidden, leaving
   // a small round blue button that brings it back. Persisted so a reload keeps
   // the user's choice instead of forcing the card back.
@@ -173,15 +176,25 @@
     try { chrome.storage.local.set({ [REMOTE_COMMANDS_KEY]: value }); } catch {}
     return value;
   }
-  let selectedTargetId = "none";
+  let selectedTargetId = DEFAULT_TARGET_ID;
   try {
     chrome.storage.local.get(TARGET_STORAGE_KEY, (result) => {
       const saved = result && result[TARGET_STORAGE_KEY];
       if (typeof saved === "string" && saved) {
-        selectedTargetId = saved;
+        selectedTargetId = normalizeTargetId(saved);
+        if (selectedTargetId !== saved) {
+          try {
+            chrome.storage.local.set({ [TARGET_STORAGE_KEY]: selectedTargetId }, () => {
+              const error = chrome.runtime && chrome.runtime.lastError;
+              if (error) console.error("[snapgentV3] Could not migrate selected MCP target:", error);
+            });
+          } catch (error) {
+            console.error("[snapgentV3] Could not migrate selected MCP target:", error);
+          }
+        }
         refreshActiveToolNames();
         if (ui.setTarget) {
-          ui.setTarget(saved);
+          ui.setTarget(selectedTargetId);
           bg({ type: "status" }).then((status) => status && ui.setStatus(status));
         }
       }
@@ -215,6 +228,150 @@
     mcpEnabled = { ...mcpEnabled, [id]: !!on };
     try { chrome.storage.local.set({ [MCP_ENABLED_KEY]: mcpEnabled }); } catch {}
   }
+
+  // -- Session journal (Save session) ------------------------------------
+  // Keeps a running log of the agent's tool calls and writes it as a markdown
+  // handoff file, so another AI can continue the work if this one stops (usage
+  // limit, error, closed tab). Only for the VS Code and Roblox Studio targets.
+  // The browser cannot write to disk, so the file goes through the bridge: the
+  // VS Code server's write_file (also used when the selected target is Roblox
+  // Studio). The latest sessions are also kept in chrome.storage.local as a
+  // fallback for when VS Code is not reachable.
+  const ZS_SESS_DIR = "snapgent-extension/sessions";
+  const ZS_SESS_KEY = "zsSaveSession";
+  const ZS_SESS_BACKUP_KEY = "zsSessionBackup";
+  const ZS_SESS_MAX_STEPS = 200;
+  const ZS_SESS_EVERY = 3;
+  const ZS_SESS_MS = 60000;
+  let zsSessOn = true;
+  try {
+    chrome.storage.local.get(ZS_SESS_KEY, (r) => {
+      if (r && typeof r[ZS_SESS_KEY] === "boolean") zsSessOn = r[ZS_SESS_KEY];
+    });
+  } catch {}
+  function zsSessSetOn(on) {
+    zsSessOn = !!on;
+    try { chrome.storage.local.set({ [ZS_SESS_KEY]: zsSessOn }); } catch {}
+  }
+  function zsSessTargetOk() { return selectedTargetId === "vscode" || selectedTargetId === "roblox"; }
+  const zsSess = { key: null, file: "", startedAt: 0, steps: [], total: 0, sinceSave: 0, lastSaveAt: 0, note: "", saving: false, queued: null, dirDone: false, warned: false };
+  function zsSessClip(v, n) {
+    const s = String(v == null ? "" : v).replace(/\s+/g, " ").trim();
+    return s.length > n ? s.slice(0, n) + " [cut]" : s;
+  }
+  function zsSessReset(key) {
+    const d = new Date();
+    const p2 = (n) => String(n).padStart(2, "0");
+    const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
+    zsSess.key = key;
+    zsSess.startedAt = d.getTime();
+    zsSess.steps = [];
+    zsSess.total = 0;
+    zsSess.sinceSave = 0;
+    zsSess.lastSaveAt = 0;
+    zsSess.note = "";
+    zsSess.dirDone = false;
+    zsSess.file = `${ZS_SESS_DIR}/${stamp}-${P.id}-${selectedTargetId}.md`;
+  }
+  function zsSessMarkdown(status) {
+    const L = [];
+    L.push("# snapgentV3 session handoff", "");
+    L.push("> Saved automatically so another AI can continue this work if the current one stops (usage limit, error, closed tab).", "");
+    L.push(`- Status: ${status}${zsSess.note ? " - " + zsSess.note : ""}`);
+    L.push(`- Saved at: ${new Date().toISOString()}`);
+    L.push(`- Started at: ${new Date(zsSess.startedAt).toISOString()}`);
+    L.push(`- AI site: ${P.displayName || P.id}`);
+    L.push(`- MCP target: ${selectedTargetId}`);
+    L.push(`- Conversation: ${location.href}`);
+    L.push(`- Tool calls so far: ${zsSess.total}${zsSess.total > zsSess.steps.length ? ` (last ${zsSess.steps.length} shown)` : ""}`, "");
+    L.push("## How to continue (for the next AI)", "");
+    L.push("1. Read the steps below to see what was already done. Do not repeat finished steps.");
+    L.push("2. Check the real state before editing (git_status / git_diff, or the Studio state), because the last step may have been cut off.");
+    L.push("3. Continue from the last step. If the original goal is unclear, ask the user.", "");
+    L.push("## Steps", "");
+    const base = zsSess.total - zsSess.steps.length;
+    zsSess.steps.forEach((s, i) => {
+      L.push(`${base + i + 1}. [${new Date(s.at).toISOString().slice(11, 19)}] ${s.ok ? "ok" : "ERROR"} ${s.tool} ${s.args}`);
+      L.push(`   result: ${s.out}`);
+    });
+    return L.join("\n");
+  }
+  function zsSessBackup(content) {
+    try {
+      const c = String(content).slice(0, 60000);
+      const file = zsSess.file;
+      chrome.storage.local.get(ZS_SESS_BACKUP_KEY, (r) => {
+        const all = (r && r[ZS_SESS_BACKUP_KEY]) || {};
+        all[file] = { at: Date.now(), content: c };
+        const next = {};
+        Object.keys(all).sort((a, b) => all[b].at - all[a].at).slice(0, 5).forEach((k) => { next[k] = all[k]; });
+        chrome.storage.local.set({ [ZS_SESS_BACKUP_KEY]: next });
+      });
+    } catch {}
+  }
+  async function zsSessSave(status) {
+    if (!zsSessOn || !zsSessTargetOk() || !zsSess.file || !zsSess.steps.length) return;
+    if (zsSess.saving) { zsSess.queued = status; return; }
+    zsSess.saving = true;
+    zsSess.sinceSave = 0;
+    zsSess.lastSaveAt = Date.now();
+    const content = zsSessMarkdown(status);
+    zsSessBackup(content);
+    try {
+      const call = (name, args) => bg({ type: "call_tool", name, arguments: args, timeout: 15000, server: "vscode" });
+      if (!zsSess.dirDone) {
+        await call("create_directory", { path: ZS_SESS_DIR });
+        zsSess.dirDone = true;
+      }
+      const r = await call("write_file", { path: zsSess.file, content });
+      if (!r || r.ok === false) {
+        zsSess.dirDone = false;
+        diag("session.saveFail", { error: String((r && (r.error || r.kind)) || "no reply").slice(0, 120) });
+        if (!zsSess.warned) {
+          zsSess.warned = true;
+          try { ui.toast("Session not written to disk (VS Code server unreachable). A copy is kept in the browser."); } catch {}
+        }
+      } else {
+        diag("session.saved", { file: zsSess.file, steps: zsSess.steps.length, status });
+      }
+    } catch (e) {
+      diag("session.saveError", { msg: String((e && e.message) || e).slice(0, 120) });
+    } finally {
+      zsSess.saving = false;
+      const q = zsSess.queued;
+      zsSess.queued = null;
+      if (q) zsSessSave(q);
+    }
+  }
+  function zsSessRecord(call, feedback) {
+    if (!zsSessOn || !zsSessTargetOk()) return;
+    const key = P.conversationKey ? P.conversationKey() : "";
+    if (zsSess.key !== key || !zsSess.file) zsSessReset(key);
+    let argStr = "";
+    try { argStr = JSON.stringify(call.arguments || {}); } catch {}
+    const fb = String(feedback || "");
+    zsSess.total++;
+    zsSess.steps.push({
+      at: Date.now(),
+      tool: call.tool,
+      args: zsSessClip(argStr, 300),
+      ok: !fb.startsWith("ERROR"),
+      out: zsSessClip(fb.replace(/^Output of '[^']*':\n/, ""), 600),
+    });
+    if (zsSess.steps.length > ZS_SESS_MAX_STEPS) zsSess.steps.shift();
+    zsSess.sinceSave++;
+    if (zsSess.sinceSave >= ZS_SESS_EVERY || Date.now() - zsSess.lastSaveAt >= ZS_SESS_MS) zsSessSave("in progress");
+  }
+  function zsSessNote(text) { zsSess.note = zsSessClip(text, 200); }
+  function zsSessSectionHtml() {
+    const ok = zsSessTargetOk();
+    return `<section class="zs-menu-sec"><div class="zs-sec-label"><span>Session</span></div><label class="zs-mcp-row zs-skill-row${ok ? "" : " zs-skill-dim"}"${ok ? "" : ' title="Only available for VS Code and Roblox Studio"'}><span class="zs-mcp-row-info"><span class="zs-mcp-row-name">Save session</span><span class="zs-mcp-row-meta">Auto-save progress to ${ZS_SESS_DIR}/ so another AI can continue if this one stops</span></span><input type="checkbox" class="zs-mcp-check" id="zs-save-session" ${zsSessOn ? "checked" : ""} ${ok ? "" : "disabled"}><span class="zs-mcp-toggle"></span></label></section>`;
+  }
+  window.addEventListener("pagehide", () => {
+    try {
+      if (zsSessOn && zsSessTargetOk() && zsSess.steps.length && zsSess.sinceSave > 0) zsSessBackup(zsSessMarkdown("page closed"));
+    } catch {}
+  });
 
   const A = {
     running: false,
@@ -387,7 +544,7 @@
     A.sendToken = P.lastAssistantId ? P.lastAssistantId() : undefined;
   }
 
-  async function submitAndGetBase(text, images) {
+  async function submitAndGetBase(text, images, abortOnSendFailure = false) {
     captureSendToken();
     diag("send", { text: String(text).slice(0, 60), busy: P.isBusyNow() });
     A.injecting = true;
@@ -423,6 +580,7 @@
       // feedback to be sent several times. Send ONLY while visible.
       let tries = 0;
       let messageSent = false;
+      let sendUnconfirmed = false;
       const maxTries = Number.isInteger(P.sendRetryLimit) && P.sendRetryLimit > 0
         ? P.sendRetryLimit
         : 4;
@@ -460,12 +618,30 @@
         // The site clears the textarea as soon as the send is accepted - faster
         // and more reliable than waiting for a DOM turn count change.
         await waitFor(() => {
-          if (P.editorText().trim() === "") messageSent = true;
-          return messageSent || landed();
+          if (landed() || (abortOnSendFailure && P.reliableCounts && P.isGenerating())) {
+            messageSent = true;
+            return true;
+          }
+          if (!(abortOnSendFailure && P.reliableCounts) && P.editorText().trim() === "") {
+            messageSent = true;
+            return true;
+          }
+          return false;
         }, 3500);
         tries++;
+        if (abortOnSendFailure && P.reliableCounts &&
+            !messageSent && P.editorText().trim() === "" && !landed()) {
+          sendUnconfirmed = true;
+          break;
+        }
       }
       if (messageSent) diag("send.cleared", { tries });
+      if (sendUnconfirmed) {
+        diag("send.unconfirmed", { tries });
+        ui.banner("warn", "Start message not confirmed",
+          `${P.displayName} cleared the composer, but no new turn appeared. Check the chat before clicking Start again.`);
+        return null;
+      }
       // All retries exhausted with NO evidence the message landed (textarea never
       // cleared, no new turn). Silently returning here left the loop waiting for
       // a reply that will never come (~60s "empty" timeout) with zero explanation
@@ -474,6 +650,14 @@
       // themselves instead of watching a stuck bar.
       if (!messageSent && !landed() && !A.stop) {
         diag("send.failed", { tries });
+        if (typeof P.clearComposer === "function") {
+          try { await P.clearComposer(); } catch {}
+        }
+        if (abortOnSendFailure) {
+          ui.banner("warn", "Start message not sent",
+            `${P.displayName} did not accept the startup message. Check the composer and click Start again.`);
+          return null;
+        }
         ui.banner("warn", "Message could not be sent",
           `Send "continue" to resume.`);
       }
@@ -1616,6 +1800,7 @@
                         // Stop click that landed before this loop actually started
     A.loopKey = null; // pinned by syncSessionState once this chat has an id + content
     let truncCount = 0;
+    let zsEndStatus = "loop ended"; // status written to the session journal when the loop stops
     const MAX_TRUNC = 6;
     // Re-send the command list after this many successful tool calls. Kept high
     // so the reminder does not bloat the context too often.
@@ -1879,6 +2064,10 @@
             id: P.lastAssistantId ? P.lastAssistantId() : undefined,
           };
 
+          // Session journal: log this finished call (no-op unless Save session is on
+          // and the target is VS Code or Roblox Studio).
+          try { zsSessRecord(call, feedback); } catch {}
+
           // Re-inject the command list every REMIND_TOOLS_EVERY successful calls.
           // Appended UNDER the tool result and clearly marked as a reminder, so a
           // model that has drifted from the exact command names gets re-anchored
@@ -1916,7 +2105,15 @@
     } catch (e) {
       diag("loop.error", { msg: String((e && e.message) || e) });
       ui.banner("warn", "Internal loop error", String((e && e.message) || e));
+      zsEndStatus = "stopped by error";
+      try { zsSessNote(String((e && e.message) || e)); } catch {}
     } finally {
+      // Session journal: final save when the loop ends (stop, limit, error, or done).
+      // Decided here, before A.stop is reset below.
+      try {
+        if (A.stop) zsEndStatus = "stopped by user";
+        zsSessSave(zsEndStatus);
+      } catch {}
       A.running = false;
       A.stop = false;
       // Keep the "Stopping…" state while the site's stream is still draining
@@ -2203,7 +2400,7 @@
     workspaceSkills = allSkills.filter((s) => isSkillEnabled(s.name));
   }
 
-  // â”€â”€ Antislop: bundled skill (core/antislop-data.js), Word + VS Code only â”€â”€
+  // ── Antislop: bundled skill (core/antislop-data.js), Word + VS Code only ──
   // Word: a condensed rule set goes straight into the system prompt (there is no
   // workspace the model could read). VS Code: the skill files are installed into
   // .snapgent/skills/ (never overwriting) and the model reads them on demand.
@@ -2211,16 +2408,16 @@
   const ANTISLOP_TARGETS = ["word", "vscode"];
   let antislopEnabled = false; // off until the user turns it on
   try {
-    chrome.storage.local.get(ANTISLOP_KEY, (r) => { antislopEnabled = !!(r && r[ANTISLOP_KEY]); });
+    chrome.storage.local.get(ANTISLOP_KEY, (r) => { antislopEnabled = false; try { chrome.storage.local.remove(ANTISLOP_KEY); } catch (e) {} });
   } catch (error) {
     console.warn("[snapgentV3] Could not load Antislop toggle:", error);
   }
-  function antislopApplies(id = selectedTargetId) { return ANTISLOP_TARGETS.includes(id); }
+  function antislopApplies(id = selectedTargetId) { return false; /* Antislop disabled */ }
   function antislopNames() {
-    return typeof ZS_ANTISLOP === "undefined" ? [] : Object.keys(ZS_ANTISLOP.vscode);
+    return []; /* Antislop disabled */
   }
   function antislopWordRules() {
-    return selectedTargetId === "word" && antislopEnabled && typeof ZS_ANTISLOP !== "undefined" ? ZS_ANTISLOP.word : "";
+    return ""; /* Antislop disabled */
   }
   // Returns { ok:true } or { ok:false, error }. Installing never overwrites an existing skill.
   async function setAntislopEnabled(on) {
@@ -2599,8 +2796,8 @@
       if (selectedTargetId === "vscode") await loadWorkspaceSkills();
       if (!alive()) return;
       const prompt = systemPrompt();
-      const base = await submitAndGetBase(prompt);
-      if (!alive()) return;
+      const base = await submitAndGetBase(prompt, undefined, true);
+      if (!alive() || base === null) return;
       // (syncSessionState pins A.startingKey to the conversation id once the chat
       // has content, and aborts this bootstrap if the user opens a new empty chat.)
       decorate.sweep(); // show the animated "Starting Up" chip immediately
@@ -3626,21 +3823,20 @@
       root.innerHTML = `
         <div id="zs-bar">
           <span id="zs-state"></span>
-          <button id="zs-action"></button>
+          <div class="zs-sw-container"><!-- From Uiverse.io by csemszepp - https://uiverse.io/csemszepp/witty-fly-56 | MIT License, Copyright (c) codepen.io/ykadosh/pen/jOwjmJe --><label class="zs-sw-switch"><input id="zs-action" class="zs-sw-toggle" type="checkbox"><div class="zs-sw-indicator zs-sw-left"></div><div class="zs-sw-indicator zs-sw-right"></div><div class="zs-sw-button"></div></label></div>
           <button id="zs-stop" hidden>■ Stop</button>
           <div class="zs-target-wrap" title="Choose which MCP server receives commands">
             <select id="zs-target" aria-label="MCP target" hidden tabindex="-1">
-              <option value="none">None</option>
               <option value="vscode">VS Code</option>
               <option value="roblox">Roblox Studio</option>
             </select>
-            <button id="zs-target-btn" type="button" aria-haspopup="listbox" aria-label="Choose MCP target"><span id="zs-target-name"></span></button>
+            <button id="zs-target-btn" type="button" aria-haspopup="listbox" aria-label="Choose MCP target"><span id="zs-target-name">VS Code</span></button>
             <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
           </div>
           <button id="zs-switch" aria-label="Switch AI and options" title="Switch AI and options"><span id="zs-switch-name"></span><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></button>
           <button id="zs-bar-hide" type="button" aria-label="Hide status card" title="Hide status card"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 15 12 9 18 15"/></svg></button>
         </div>
-        <button id="zs-dot" type="button" hidden aria-label="Show Snapgent status" title="Show Snapgent status"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg></button>
+        <button id="zs-dot" type="button" hidden aria-label="Show Snapgent status" title="Show Snapgent status"><span class="zs-orb" aria-hidden="true"><span class="zs-sphere"></span><svg class="zs-orb-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><mask id="zs-orb-waves" maskUnits="userSpaceOnUse"><g fill="none" stroke="white" stroke-linecap="round" stroke-linejoin="round"><path d="M5,50 C25,50 30,20 50,20 C70,20 75,50 95,50"></path><path d="M5,50 C25,50 30,20 50,20 C70,20 75,50 95,50"></path><path d="M5,50 C25,50 30,80 50,80 C70,80 75,50 95,50"></path><path d="M5,50 C25,50 30,80 50,80 C70,80 75,50 95,50"></path></g></mask><mask id="zs-orb-blurriness" maskUnits="userSpaceOnUse"><g><circle cx="50" cy="50" r="50" fill="white"></circle><ellipse cx="50" cy="50" rx="25" ry="25" fill="black"></ellipse></g></mask><mask id="zs-orb-clipping" maskUnits="userSpaceOnUse"><ellipse cx="50" cy="50" rx="25" ry="50" fill="white"></ellipse></mask><mask id="zs-orb-fade" maskUnits="userSpaceOnUse"><ellipse cx="50" cy="50" rx="45" ry="50" fill="white"></ellipse></mask></defs><g class="zs-orb-shapes" mask="url(#zs-orb-fade)"><g mask="url(#zs-orb-clipping)"><circle cx="50" cy="50" r="50" fill="currentColor" mask="url(#zs-orb-waves)"></circle></g><g mask="url(#zs-orb-blurriness)"><circle cx="50" cy="50" r="50" fill="currentColor" mask="url(#zs-orb-waves)"></circle></g></g></svg></span></button>
         <div id="zs-menu" hidden></div>
         <div id="zs-target-menu" hidden></div>
         ${P.unstableWarning ? `<button id="zs-unstable" aria-label="Provider may be unstable" hidden>⚠ unstable</button>` : ""}
@@ -3700,16 +3896,29 @@
       if (swName) swName.textContent = P.displayName || P.id;
       setTarget(selectedTargetId);
       targetSelect.addEventListener("change", () => {
-        // Switching is always allowed (even while a session is running).
-        // After the new target is persisted, reload the page so the whole
-        // extension restarts cleanly against the newly selected MCP server.
-        selectedTargetId = targetSelect.value || "none";
-        const reloadPage = () => { try { location.reload(); } catch {} };
-        try {
-          chrome.storage.local.set({ [TARGET_STORAGE_KEY]: selectedTargetId }, reloadPage);
-        } catch (error) {
+        const previousTargetId = selectedTargetId;
+        const nextTargetId = normalizeTargetId(targetSelect.value);
+        const restorePreviousTarget = (error) => {
+          selectedTargetId = previousTargetId;
+          setTarget(previousTargetId);
+          renderBar();
           console.error("[snapgentV3] Could not save selected MCP target:", error);
-          reloadPage();
+          toast(`Could not save MCP target: ${String((error && error.message) || error)}`);
+        };
+        selectedTargetId = nextTargetId;
+        setTarget(nextTargetId);
+        renderBar();
+        try {
+          chrome.storage.local.set({ [TARGET_STORAGE_KEY]: nextTargetId }, () => {
+            const error = chrome.runtime && chrome.runtime.lastError;
+            if (error) {
+              restorePreviousTarget(error);
+              return;
+            }
+            location.reload();
+          });
+        } catch (error) {
+          restorePreviousTarget(error);
         }
       });
       menuEl = root.querySelector("#zs-menu");
@@ -3740,7 +3949,9 @@
       // nested centered column, so whole-turn chips (result/sys) need re-centering.
       document.documentElement.classList.add(`zs-site-${P.id}`);
 
+      actionBtn.addEventListener("click", (e) => { if (A.starting || A.started) { e.preventDefault(); e.stopImmediatePropagation(); } });
       actionBtn.addEventListener("click", onActionClick);
+      actionBtn.addEventListener("click", () => { setTimeout(() => { if (!A.starting && !A.started) actionBtn.checked = false; }, 900); });
       stopBtn.addEventListener("click", stopLoop);
       unstableEl = root.querySelector("#zs-unstable");
       if (unstableEl) {
@@ -3853,7 +4064,7 @@
     }
 
     function getTargetName(id = selectedTargetId) {
-      if (id === "none") return "None";
+      id = normalizeTargetId(id);
       if (id === "roblox") return "Roblox Studio";
       if (id === "vscode") return "VS Code";
       if (id === "effectcraft") return "EffectCraft";
@@ -3864,25 +4075,29 @@
       getTargetName().replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
 
     function setTarget(id = selectedTargetId) {
-      if (!targetSelect) return;
+      id = normalizeTargetId(id);
       const options = [
-        { id: "none", name: "None" },
         { id: "vscode", name: "VS Code" },
         { id: "roblox", name: "Roblox Studio" },
         { id: "effectcraft", name: "EffectCraft" },
         ...mergedMcpServers()
           .filter((server) => !["vscode", "roblox", "effectcraft"].includes(server.id))
           .map((server) => ({ id: server.id, name: getTargetName(server.id) })),
-      ].filter((option) => option.id === "none" || isMcpEnabled(option.id));
+      ].filter((option) => isMcpEnabled(option.id));
       if (!options.some((option) => option.id === id)) {
         options.push({ id, name: getTargetName(id) });
       }
+      const targetName = (options.find((option) => option.id === id) || { name: id }).name;
       const optionsKey = options.map((option) => `${option.id}:${option.name}`).join("|");
-      if (targetSelect.dataset.optionsKey !== optionsKey) {
+      if (targetSelect) {
+        if (targetSelect.dataset.optionsKey !== optionsKey) {
           targetSelect.innerHTML = options
             .map((option) => `<option value="${option.id.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}">${option.name.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]))}</option>`)
             .join("");
-        targetSelect.dataset.optionsKey = optionsKey;
+          targetSelect.dataset.optionsKey = optionsKey;
+        }
+        targetSelect.value = id;
+        targetSelect.disabled = false; // never locked: the user may switch MCP target at any time
       }
       targetSelect.value = id;
       targetSelect.disabled = false; // never locked: the user may switch MCP target at any time
@@ -3909,7 +4124,11 @@
       targetMenuEl.querySelectorAll(".zs-target-opt").forEach((b) =>
         b.addEventListener("click", () => {
           targetMenuEl.hidden = true;
-          if (b.dataset.id === selectedTargetId) return;
+          if (b.dataset.id === selectedTargetId) {
+            setTarget(selectedTargetId);
+            renderBar();
+            return;
+          }
           targetSelect.value = b.dataset.id;
           targetSelect.dispatchEvent(new Event("change"));
         }));
@@ -4129,7 +4348,7 @@
       const wsOk = selectedTargetId === "vscode";
       const row = (cls, attr, name, meta, checked, dim) =>
         `<label class="zs-mcp-row zs-skill-row${dim ? " zs-skill-dim" : ""}"${dim ? ' title="Not available for this MCP target"' : ""}><span class="zs-mcp-row-info"><span class="zs-mcp-row-name">${esc(name)}</span><span class="zs-mcp-row-meta">${esc(meta)}</span></span><input type="checkbox" class="zs-mcp-check ${cls}" ${attr} ${checked ? "checked" : ""} ${dim ? "disabled" : ""}><span class="zs-mcp-toggle"></span></label>`;
-      let rows = row("zs-antislop-check", "", "Antislop", "Natural writing in Word, no AI-slop code or design in VS Code", antislopEnabled, !antislopApplies());
+      let rows = "";
       for (const s of allSkills) {
         if (bundled.includes(s.name)) continue;
         rows += row("zs-skill-check", `data-name="${esc(s.name)}"`, s.name, s.description, isSkillEnabled(s.name), !wsOk);
@@ -4154,7 +4373,8 @@
            <div class="zs-sec-label zs-sec-label-row"><span>Switch AI</span><span><button id="zs-skills-settings" class="zs-gear" title="Skills" aria-label="Skills">&#9733;</button><button id="zs-mcp-settings" class="zs-gear" title="MCP settings" aria-label="MCP settings">&#9881;</button></span></div>
            <div class="zs-site-grid">${sites}</div>
          </section>
-         ${skillsSectionHtml()}`;
+         ${skillsSectionHtml()}
+         ${zsSessSectionHtml()}`;
       const open = (url) => { try { window.open(url, "_blank", "noopener"); } catch {} menuEl.hidden = true; };
       menuEl.querySelectorAll("button.zs-site-opt, .zs-tip-opt").forEach((b) =>
         b.addEventListener("click", () => open(b.dataset.u)));
@@ -4178,6 +4398,8 @@
         box.addEventListener("change", () => setSkillEnabled(box.dataset.name, box.checked)));
       const starBtn = menuEl.querySelector("#zs-skills-settings");
       if (starBtn) starBtn.addEventListener("click", (e) => { e.stopPropagation(); menuEl.hidden = true; openSkillsSettings(); });
+      const sessBox = menuEl.querySelector("#zs-save-session");
+      if (sessBox) sessBox.addEventListener("change", () => zsSessSetOn(sessBox.checked));
     }
 
     // ── First-time onboarding card (bridge missing) ─────────────────────────
@@ -4263,6 +4485,7 @@
     function renderBar() {
       if (!bar) return;
       setTarget(selectedTargetId);
+      actionBtn.title = "";
       // indicator = an optional leading spinner; msg = the wrappable text.
       let toneClass = "standby", indicator = "", msg = "", label = "", kind = "", disabled = false, warn = false;
       // Orphaned page: check FIRST and return. Nothing below can be true any
@@ -4282,9 +4505,9 @@
       // chats share a key, and the conversation id only appears mid-bootstrap).
       else if (A.starting) {
         toneClass = "starting";
-        indicator = `<span class="zs-spin"></span>`;
-        msg = `Starting…`;
-        label = "Starting…"; kind = "starting"; disabled = true;
+        indicator = `<span class="zs-loader"><span class="zs-loader-inner"></span></span>`;
+        msg = `Start engine`;
+        label = "Start engine"; kind = "starting"; disabled = true;
       } else if (A.started && selectedTargetId !== "roblox") {
         const server = (A.bridge.servers || []).find((item) => item.id === selectedTargetId);
         const tools = activeTools().length || (server && server.tools) || 0;
@@ -4336,7 +4559,7 @@
           // session (warn=false → no zs-state-warn red text). The full nag
           // still shows when NO server is usable (the branches below).
           toneClass = "warn";
-          msg = `<b>Active</b>${tools ? ` · ${tools} tools` : ""} · Roblox offline`;
+          msg = `<b>Active</b> · Roblox offline`;
         } else if (placeDown) {
           toneClass = "warn"; warn = true;
           msg = `<b>Active</b> · open a place in Studio`;
@@ -4458,13 +4681,13 @@
       bar.classList.add(`tone-${toneClass}`);
       stateEl.innerHTML = indicator + `<span class="zs-state-txt">${msg}</span>`;
       stateEl.classList.toggle("zs-state-warn", warn);
-      actionBtn.textContent = label;
+      actionBtn.setAttribute("aria-label", label);
       actionBtn.dataset.kind = kind;
       actionBtn.disabled = disabled;
       // The Stop button replaces the action button while the agent is busy.
       // With no kind (e.g. agent active, or an existing chat) there's no primary
       // action to offer, so the button is hidden entirely.
-      actionBtn.style.display = (busy || !kind) ? "none" : "";
+      { const swBox = actionBtn.closest(".zs-sw-container") || actionBtn; const swOn = !!(A.starting || A.started); clearTimeout(actionBtn._zsHideT); actionBtn.checked = swOn; swBox.style.display = (!swOn && (busy || !kind)) ? "none" : ""; }
       // AI selector + tips/support: only once a session is live. Discord stays
       // visible in every state (it's the help link).
       if (switchBtn) switchBtn.style.display = showExtras ? "" : "none";
@@ -5025,7 +5248,7 @@
       if (!cover) {
         cover = document.createElement("div");
         cover.id = "zs-input-cover";
-        cover.innerHTML = `<span class="zs-cover-spin" aria-hidden="true"></span><span class="zs-cover-main">Agent is working…</span>`;
+        cover.innerHTML = `<span class="zs-loader" aria-hidden="true"><span class="zs-loader-inner"></span></span><span class="zs-cover-main">Processing</span>`;
         document.documentElement.appendChild(cover);
       }
       cover.dataset.on = "1"; // intent flag: keep the place() loop alive while set
@@ -5238,7 +5461,7 @@
     }
 
     build();
-    return { setStatus, setTarget, getTargetName, staleExtensionAlert, setStarted, setStarting, showStop, markStopping, inputCover, setCoverDetail, toast, banner, showImages, nudgeStart, updateStartGate, refreshSetup, getCustomPrompt, openMenu: (toSupport) => openMenuFn && openMenuFn(toSupport) };
+    return { setStatus, setTarget: (id) => { setTarget(id); renderBar(); }, getTargetName, staleExtensionAlert, setStarted, setStarting, showStop, markStopping, inputCover, setCoverDetail, toast, banner, showImages, nudgeStart, updateStartGate, refreshSetup, getCustomPrompt, openMenu: (toSupport) => openMenuFn && openMenuFn(toSupport) };
   })();
 
   // ── Live token + timer, shown ONLY on a tool call's chip detail. The

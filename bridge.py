@@ -179,7 +179,7 @@ MCP_START_TIMEOUT = 90.0  # uvx cold start can take ~a minute on first run
 # string breaks installs whose MCP package simply moved first.
 MCP_PROTOCOL_VERSION = "2025-06-18"
 MCP_SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
-BRIDGE_VERSION = "3.9.15"
+BRIDGE_VERSION = "3.9.17"
 MAX_LOG_CHARS = 1000
 MAX_CONCURRENT_REQUESTS = 32
 BIG_PAYLOAD_THREAD_BYTES = 256 * 1024

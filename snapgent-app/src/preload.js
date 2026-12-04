@@ -8,7 +8,7 @@ const fs = require("fs");
 const path = require("path");
 
 const EXT = path.join(__dirname, "..", "extension");
-const VERSION = "3.9.15";
+const VERSION = "3.9.17";
 
 // hostname -> provider file (mirrors manifest.json content_scripts)
 const PROVIDERS = {
@@ -66,6 +66,8 @@ if (provider && isTop && location.protocol === "https:") {
       return cb ? undefined : p;
     },
     onMessage: { addListener: (fn) => listeners.add(fn), removeListener: (fn) => listeners.delete(fn) },
+    // Trusted Enter keypress (main process sendInputEvent); only honoured on Gemini.
+    nativeEnter: () => ipcRenderer.invoke("zs:native-enter").catch(() => false),
   };
   const local = {
     get(keys, cb) {

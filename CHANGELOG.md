@@ -2,6 +2,56 @@
 
 All notable changes to snapgentV3 Free are documented here.
 
+## [V3.9.17] - 2026-12-04
+
+### Added
+- **Save session.** A new "Save session" toggle in the Snapgent menu (on by default) keeps a
+  running log of the agent's tool calls and writes it as a markdown handoff file to
+  `snapgent-extension/sessions/`, so another AI can continue the work if the current one stops
+  (usage limit, error, Stop or closed tab). It saves every 3 tool calls or 60 seconds, and again
+  when the loop ends. Available for the VS Code and Roblox Studio targets. Files are written
+  through the VS Code server, and the latest 5 sessions are also kept in the browser as a
+  fallback when that server is unreachable. The `sessions/` folder is git-ignored because it
+  can contain sensitive chat data.
+- New loader animation (ring with gradient core) for the bar's starting state and the working
+  cover.
+
+### Changed
+- The bar status reads "Start engine" while starting, and the working cover reads "Processing".
+- The status line no longer shows the tool count.
+- DeepSeek is hidden from the Switch AI list (disabled, not removed).
+- Extension, Python bridge and Snapgent App status version bumped to **3.9.17**.
+
+## [V3.9.16] - 2026-12-03
+
+### Added
+- **Neumorphism overlay theme.** The Snapgent bar, Stop button, action switch and the
+  minimized orb use a white neumorphism style (`overlay-neumorphism.css`), loaded on every
+  provider. The minimized button is an animated orb.
+
+### Fixed
+- **Gemini: Start now reliably sends the first message.** The typed text is verified against
+  the composer before sending, including Quill turning a leading `- ` or `* ` into a bullet,
+  with a paste fallback when typing is not accepted.
+- **Gemini: send button detection.** The send button is found by icon or by label in several
+  languages, and is clicked with a full pointer event sequence. If the click is ignored, Enter
+  is pressed as a fallback, and the desktop app sends a trusted Enter keypress that Gemini
+  does not ignore.
+- **Gemini: failed Start no longer hangs.** When the startup message is not accepted, the
+  composer is cleared and a warning is shown instead of waiting for a reply that never comes.
+  If the composer clears but no new turn appears, the bar asks you to check the chat.
+- **Gemini: correct input box.** The visible editor inside the input area is used, so a hidden
+  or duplicate editor is no longer typed into.
+- **Gemini: bar and target menu clickable.** The bar and the MCP target menu receive clicks
+  inside Gemini's composer wrapper.
+- Popup text encoding restored (`â€¦`, `â†»`, `âŸ³`, `â–¶`, `âš™`).
+
+### Changed
+- VS Code is the default MCP target. The "None" option is removed, and saved "none" values
+  migrate to VS Code.
+- The Antislop toggle is disabled.
+- Extension, Python bridge and Snapgent App status version bumped to **3.9.16**.
+
 ## [V3.9.15] - 2026-11-30
 
 ### Added
