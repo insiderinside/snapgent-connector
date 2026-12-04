@@ -286,8 +286,10 @@ ok("a miss is debuggable from the page itself",
 // reflected live behavior and the user asked for it to go, so the provider must
 // stop declaring unstableWarning - while providers that still need the notice
 // keep theirs, since the core renders the pill only when a provider opts in.
-ok("gemini no longer declares an unstable warning",
-  !/unstableWarning\s*:/.test(gem));
+// Upstream (V3.9.17, a7a7f13) re-introduced the notice: Gemini really does stop
+// emitting tool blocks after a while in long sessions. Keep it and assert the copy.
+ok("gemini warns about tool drift in long sessions",
+  /unstableWarning:\s*\n?\s*"Gemini may stop using tools/.test(gem));
 ok("the pill still has a renderer for providers that declare it",
   /P\.unstableWarning \? `<button id="zs-unstable"/.test(src));
 const glmTs = fs.readFileSync(__dirname + "/providers/glm.js", "utf8");

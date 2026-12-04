@@ -4102,7 +4102,7 @@
       targetSelect.value = id;
       targetSelect.disabled = false; // never locked: the user may switch MCP target at any time
       const nameEl = targetNameEl || (root && root.querySelector("#zs-target-name"));
-      if (nameEl) nameEl.textContent = (options.find((option) => option.id === id) || { name: id }).name;
+      if (nameEl) nameEl.textContent = targetName;
       if (targetMenuEl && !targetMenuEl.hidden) renderTargetMenu();
     }
 

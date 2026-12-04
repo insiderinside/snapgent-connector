@@ -35,10 +35,10 @@ ok("Gemini target menu remains clickable outside the bar",
 
 // ── 2. A spinner sits beside "Agent is working…" ───────────────────────────
 ok("cover markup includes the spinner before the label",
-  /<span class="zs-cover-spin"[^>]*><\/span><span class="zs-cover-main">Agent is working…<\/span>/.test(src));
+  /<span class="zs-loader" aria-hidden="true"><span class="zs-loader-inner"><\/span><\/span><span class="zs-cover-main">Processing<\/span>/.test(src));
 ok("cover spinner has a rotation animation",
-  /#zs-input-cover \.zs-cover-spin \{[^}]*animation: zs-cover-spin/.test(css) &&
-  /@keyframes zs-cover-spin \{ to \{ transform: rotate\(360deg\); \} \}/.test(css));
+  /\.zs-loader \{[^}]*animation: zs-loader-ring/.test(css) &&
+  /@keyframes zs-loader-ring/.test(css) && /@keyframes zs-loader-core/.test(css));
 
 // ── 3. Hide button → round blue button → restore ───────────────────────────
 ok("status card has a hide button",
