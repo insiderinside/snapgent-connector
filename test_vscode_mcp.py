@@ -1,4 +1,6 @@
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -136,11 +138,47 @@ class VscodeMcpTests(unittest.TestCase):
             "new new",
         )
 
-    def _exchange(self, payload):
+    def _exchange(self, payload, expect=1, wait=2.0):
+        # tools/call answers from a worker thread now, so wait for the reply
+        # instead of assuming handle_request returns it inline.
         sent = []
         with patch.object(vscode_mcp, "send_message", side_effect=sent.append):
             vscode_mcp.handle_request(payload)
+            deadline = time.monotonic() + wait
+            while len(sent) < expect and time.monotonic() < deadline:
+                time.sleep(0.005)
         return sent
+
+    def test_slow_tool_does_not_block_a_fast_call(self):
+        # Regression: tools/call ran on the read loop, so a 30 s run_command made a
+        # 5 s list_dir probe time out and the bridge killed the whole server.
+        release = threading.Event()
+
+        def dispatch(name, args):
+            if name == "run_command":
+                release.wait(2.0)
+                return "slow"
+            return vscode_mcp.list_dir(args.get("path", "."))
+
+        self._initialize("2025-06-18")
+        sent = []
+        with patch.object(vscode_mcp, "send_message", side_effect=sent.append), \
+                patch.object(vscode_mcp, "tool_dispatch", side_effect=dispatch):
+            vscode_mcp.handle_request({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": {"name": "run_command", "arguments": {"command": "sleep"}},
+            })
+            vscode_mcp.handle_request({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": {"name": "list_dir", "arguments": {"path": "."}},
+            })
+            deadline = time.monotonic() + 1.5
+            while not any(m.get("id") == 11 for m in sent) and time.monotonic() < deadline:
+                time.sleep(0.005)
+            ids = [m.get("id") for m in sent]
+            release.set()
+        self.assertIn(11, ids)
+        self.assertNotIn(10, ids, "the slow tool blocked the fast one")
 
     def _initialize(self, version):
         sent = self._exchange({

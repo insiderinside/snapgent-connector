@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 from urllib.parse import unquote, urlparse
@@ -640,9 +641,13 @@ def tool_dispatch(name: str, args: Dict[str, Any]) -> Any:
     return handler()
 
 
+_WRITE_LOCK = threading.Lock()
+
 def send_message(message: Dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(message, separators=(",", ":"), ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    line = json.dumps(message, separators=(",", ":"), ensure_ascii=False) + "\n"
+    with _WRITE_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
 
 def handle_request(request: Dict[str, Any]) -> None:
@@ -685,19 +690,13 @@ def handle_request(request: Dict[str, Any]) -> None:
         return
 
     if method == "tools/call":
-        try:
-            output = tool_dispatch(params.get("name", ""), params.get("arguments") or {})
-            text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
-            result: Dict[str, Any] = {"content": [{"type": "text", "text": text}]}
-            if _supports_structured_content(_negotiated_protocol):
-                result["structuredContent"] = {"result": output}
-            send_message({"jsonrpc": "2.0", "id": request_id, "result": result})
-        except Exception as error:
-            send_message({
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "error": {"code": -32603, "message": str(error)},
-            })
+        # Run the tool on its own thread so the read loop stays free. A slow tool
+        # (run_command can take 30 s, a big tree walk several seconds) used to
+        # block the loop, so a cheap 5 s probe queued behind it, timed out and
+        # took the whole server down with "MCP server stopped".
+        threading.Thread(
+            target=_run_tool_call, args=(request_id, params), daemon=True
+        ).start()
         return
 
     send_message({
@@ -707,7 +706,23 @@ def handle_request(request: Dict[str, Any]) -> None:
     })
 
 
+def _run_tool_call(request_id: Any, params: Dict[str, Any]) -> None:
+    try:
+        output = tool_dispatch(params.get("name", ""), params.get("arguments") or {})
+        text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
+        result: Dict[str, Any] = {"content": [{"type": "text", "text": text}]}
+        if _supports_structured_content(_negotiated_protocol):
+            result["structuredContent"] = {"result": output}
+        send_message({"jsonrpc": "2.0", "id": request_id, "result": result})
+    except Exception as error:
+        send_message({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "error": {"code": -32603, "message": str(error)},
+        })
+
 if __name__ == "__main__":
+
     for line in sys.stdin:
         stripped = line.strip()
         if not stripped:

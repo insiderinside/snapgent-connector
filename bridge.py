@@ -670,15 +670,10 @@ class MCPServer:
                 timeout=timeout,
             )
         except asyncio.TimeoutError:
-            # A single-threaded MCP server wedged inside one call never answers again,
-            # so stop it: `_monitor_servers` sees it as dead and respawns it, and the
-            # calls queued behind the wedged one fail fast instead of hanging.
-            log(
-                f"[{self.server_id}] {tool_name} timed out after {timeout:g}s; "
-                "restarting the MCP server."
-            )
-            self.error = f"{self.server_id} MCP server restarted after a tool timeout."
-            await self.stop()
+            # Fail this call only. tools/call now runs on its own thread, so an
+            # overrunning tool no longer wedges the read loop; stopping the server
+            # here used to kill every other in-flight call ("MCP server stopped").
+            log(f"[{self.server_id}] {tool_name} timed out after {timeout:g}s.")
             raise
         return result if isinstance(result, dict) else {"content": [{"text": str(result)}]}
 
