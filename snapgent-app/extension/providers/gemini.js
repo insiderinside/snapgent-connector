@@ -449,12 +449,27 @@ const ZSProvider = (() => {
   const INSERT_CHUNK_LINES = 120;
   function selectEditorContents(ed) {
     ed.focus();
-    if (document.execCommand("selectAll")) return;
+    // DO NOT trust execCommand("selectAll") here. When the composer is locked
+    // (contenteditable=false, set while the agent loop runs) or when Gemini's
+    // Quill instance has just re-rendered, selectAll returns TRUE but selects the
+    // whole DOCUMENT instead of the editor: the following insertText then APPENDS
+    // to the leftover draft instead of replacing it. Validated live 2026-12-10 -
+    // a 3-char draft plus a 36-char tool result left 39 chars in the composer,
+    // the retry made it 75, and the send never landed (the "tool result stuck in
+    // the composer" report). Select the editor node explicitly, then verify the
+    // selection really is inside it.
     const selection = window.getSelection();
     const range = document.createRange();
     range.selectNodeContents(ed);
     selection.removeAllRanges();
     selection.addRange(range);
+    const anchored = !!selection.anchorNode && ed.contains(selection.anchorNode);
+    if (anchored) return;
+    // Explicit range rejected (detached node after a remount): fall back to the
+    // command, but only accept it when the resulting selection is in the editor.
+    document.execCommand("selectAll");
+    const sel = window.getSelection();
+    if (sel && sel.anchorNode && !ed.contains(sel.anchorNode)) sel.collapse(ed, 0);
   }
 
   async function setEditorText(ed, text) {
@@ -465,6 +480,18 @@ const ZSProvider = (() => {
       if (lines[i]) document.execCommand("insertText", false, lines[i]);
       if (i < lines.length - 1) document.execCommand("insertLineBreak");
       if (i && i % INSERT_CHUNK_LINES === 0) await sleep(0);
+    }
+    // A failed selection does not throw - it appends. Detect the leftover and
+    // redo the insert once with a freshly verified selection, so the caller's
+    // text-match check sees our text and does not retype on top of it (each
+    // retry used to grow the composer: 36 -> 39 -> 75 characters).
+    const wanted = normalizeEditorText(text);
+    if (wanted && normalizeEditorText(ed.innerText || ed.textContent) !== wanted) {
+      diag("send.selectionMissed", { expected: wanted.length, actual: normalizeEditorText(ed.innerText || ed.textContent).length });
+      selectEditorContents(ed);
+      for (let i = 0; i < 1; i++) {
+        if (text) document.execCommand("insertText", false, text);
+      }
     }
     if (lines.length > INSERT_CHUNK_LINES) diag("send.insertDone", { lines: lines.length, ms: Date.now() - t0 });
   }
