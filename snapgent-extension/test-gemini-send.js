@@ -17,6 +17,7 @@ function loadGeminiProvider(rel, acceptInput, options = {}) {
       focus() {},
       setAttribute() {},
       dispatchEvent() {},
+      contains(node) { return node === candidate; },
       getClientRects: () => visible ? [{}] : [],
     };
     Object.defineProperty(candidate, "textContent", {
@@ -41,6 +42,18 @@ function loadGeminiProvider(rel, acceptInput, options = {}) {
   let stopClicks = 0;
   const clickEvents = [];
   let selectionActive = false;
+  // Real-world 2026-12-10: execCommand("selectAll") returns TRUE while the
+  // browser selects the whole DOCUMENT (composer locked / Quill just remounted),
+  // so insertText APPENDS to the leftover draft instead of replacing it. Model
+  // that with selectAllIsPage: the command "succeeds" but nothing gets selected.
+  const bodyNode = { body: true };
+  const selection = {
+    anchorNode: null,
+    removeAllRanges() { this.anchorNode = null; },
+    addRange(range) { this.anchorNode = range && range.node ? range.node : null; },
+    collapse(node) { this.anchorNode = node; },
+  };
+  const selectionCoversEditor = () => selectionActive || selection.anchorNode === editor;
   const sendButton = {
     offsetParent: options.fixedButton ? null : {},
     getClientRects: () => options.hiddenButton ? [] : [{}],
@@ -107,32 +120,39 @@ function loadGeminiProvider(rel, acceptInput, options = {}) {
     querySelector: (selector) => selector === "input-area-v2"
       ? (options.hiddenAreaFirst ? hiddenInputArea : inputArea)
       : null,
-    createRange: () => ({ selectNodeContents() {} }),
+    createRange: () => {
+      const range = { node: null, selectNodeContents(node) { this.node = node; } };
+      return range;
+    },
     execCommand(command, _showUI, value) {
       if (!acceptInput) return false;
       if (command === "selectAll") {
+        if (options.selectAllIsPage) {
+          selection.anchorNode = bodyNode;
+          return true;
+        }
         selectionActive = true;
         return true;
       }
       if (command === "insertText") {
-        if (selectionActive) editor.text = "";
+        if (selectionCoversEditor()) editor.text = "";
         selectionActive = false;
         editor.text += value;
       }
       if (command === "insertLineBreak") {
-        if (selectionActive) editor.text = "";
+        if (selectionCoversEditor()) editor.text = "";
         selectionActive = false;
         editor.text += "\n";
       }
       if (command === "delete") {
-        if (selectionActive) editor.text = "";
+        if (selectionCoversEditor()) editor.text = "";
         selectionActive = false;
       }
       return true;
     },
   };
   const window = {
-    getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
+    getSelection: () => selection,
   };
   let now = options.now === undefined ? 1000 : options.now;
   const testSetTimeout = (callback, ms) => setTimeout(() => {
@@ -209,6 +229,24 @@ async function main() {
       `${source}: does not append the new prompt to stale composer text`);
     assert.strictEqual(prefilled.clicks(), 1,
       `${source}: clicks send after replacing prefilled composer text`);
+
+    // Regression 2026-12-10: the composer held a leftover draft and
+    // execCommand("selectAll") selected the whole page instead of the editor, so
+    // the tool result was APPENDED (36 chars -> draft+36 -> 75 on retry) and the
+    // send never landed. The fix selects the editor node explicitly.
+    const pageSelect = loadGeminiProvider(source, true,
+      { initialText: "xyz", selectAllIsPage: true });
+    assert.strictEqual(await pageSelect.provider.typeAndSend("startup prompt"), true,
+      `${source}: sends when selectAll wrongly selects the page`);
+    assert.strictEqual(pageSelect.editor.text, "startup prompt",
+      `${source}: never appends to a leftover draft when selectAll misses the editor`);
+
+    const pageSelectBig = loadGeminiProvider(source, true,
+      { initialText: "abc", selectAllIsPage: true });
+    const toolResult = "TOOLRESULT:" + "a".repeat(25); // 36 chars, the live shape
+    await pageSelectBig.provider.typeAndSend(toolResult);
+    assert.strictEqual(pageSelectBig.editor.text.length, 36,
+      `${source}: stacked-draft regression keeps the composer at 36 chars, not 39`);
 
     const draft = loadGeminiProvider(source, true, { initialText: "unsent startup prompt" });
     assert.strictEqual(await draft.provider.clearComposer(), true,
