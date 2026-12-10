@@ -62,10 +62,39 @@ function loadGeminiProvider(rel, acceptInput, options = {}) {
       }
     },
   };
+  const decoys = (options.decoys || []).map((spec) => {
+    const decoyIcon = {
+      getAttribute: (name) => name === "fonticon" ? (spec.icon || null) : null,
+      textContent: "",
+    };
+    return {
+      getClientRects: () => [{}],
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 20, height: 20 }),
+      querySelector: () => decoyIcon,
+      getAttribute: (name) => name === "aria-label" ? (spec.label || null) : null,
+      disabled: false,
+      clickEvents: 0,
+      get clicks() { return this.clickEvents; },
+      dispatchEvent() { this.clickEvents++; return true; },
+      click() { this.clickEvents++; },
+    };
+  });
+  // Gemini can render the send control as a SIBLING of the composer's input
+  // area, one wrapper above. options.sendOutsideArea models that layout.
   inputArea = {
-    querySelectorAll: (selector) => selector === "button" ? [sendButton] : [],
+    // DOM order is not guaranteed: the decoys come FIRST, which is what makes an
+    // unguarded label match pick one of them.
+    querySelectorAll: (selector) => selector === "button"
+      ? (options.sendOutsideArea ? [...decoys] : [...decoys, sendButton])
+      : [],
     querySelector: () => null,
   };
+  if (options.sendOutsideArea) {
+    inputArea.parentElement = {
+      querySelectorAll: (selector) => selector === "button" ? [sendButton] : [],
+      parentElement: null,
+    };
+  }
   hiddenInputArea = {
     querySelectorAll: () => [],
     querySelector: () => null,
@@ -141,6 +170,7 @@ function loadGeminiProvider(rel, acceptInput, options = {}) {
     clicks: () => clicked,
     clickEvents: () => clickEvents,
     stopClicks: () => stopClicks,
+    decoyClicks: () => decoys.reduce((n, decoy) => n + decoy.clicks, 0),
     advance: (ms) => { now += ms; },
   };
 }
@@ -209,6 +239,32 @@ async function main() {
     assert.strictEqual(await localized.provider.typeAndSend("startup prompt"), true,
       `${source}: finds Gemini's localized accessible send button`);
     assert.strictEqual(localized.clicks(), 1, `${source}: clicks the labeled send button once`);
+
+    // Regression: the same input area also holds mic and attachment buttons, and
+    // localized builds label them with the words a submit matcher catches. Clicking
+    // one leaves the tool result stranded in the composer.
+    const decoyButtons = loadGeminiProvider(source, true, {
+      icon: null,
+      label: "Kirim pesan",
+      decoys: [
+        { icon: "mic", label: "Kirim dengan mikrofon" },
+        { icon: "add_photo_alternate", label: "Kirim lampiran berkas" },
+      ],
+    });
+    assert.strictEqual(await decoyButtons.provider.typeAndSend("startup prompt"), true,
+      `${source}: still sends with mic/attach buttons present`);
+    assert.strictEqual(decoyButtons.clicks(), 1,
+      `${source}: clicks the send control, not a mic or attachment lookalike`);
+    assert.strictEqual(decoyButtons.decoyClicks(), 0,
+      `${source}: never clicks a microphone or upload button`);
+
+    const outsideArea = loadGeminiProvider(source, true, { sendOutsideArea: true });
+    assert.strictEqual(await outsideArea.provider.typeAndSend("startup prompt"), true,
+      `${source}: sends when the action button sits outside the input area`);
+    assert.strictEqual(outsideArea.clicks(), 1,
+      `${source}: finds the send control rendered one wrapper above the composer`);
+    assert.strictEqual(outsideArea.decoyClicks(), 0,
+      `${source}: still ignores mic/attach decoys outside the input area`);
 
     const fixedButton = loadGeminiProvider(source, true, {
       icon: null,
