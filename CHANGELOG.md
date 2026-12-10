@@ -2,6 +2,23 @@
 
 All notable changes to snapgentV3 Free are documented here.
 
+## [V3.9.18] - 2026-12-10
+
+### Fixed
+- **Gemini: tool results stranded in the composer.** Sending a tool result back to Gemini could
+  leave it sitting in the composer, so the agent waited for a reply it had never asked for. Four
+  causes, all on the send path:
+  - The send control is now looked up in the composer's input area **and up to two ancestors**, so
+    a button rendered as a sibling of `<input-area-v2>` is found instead of silently missed.
+  - Mic and attachment buttons share that input area; in localized builds their labels ("Kirim
+    dengan mikrofon", "Kirim lampiran berkas") matched the submit pattern and were clicked
+    instead. They are now excluded before the icon/label match runs.
+  - The button is re-resolved and clicked a second time before falling back, because Angular
+    remounts it on state changes and a click on the detached node goes nowhere.
+  - The submit chain is click → re-click → native Enter (Electron) → synthetic Enter →
+    `form.requestSubmit()`, each verified by an independent signal (composer emptied, or
+    generation started). A form containing a password field is never submitted.
+
 ## [V3.9.17] - 2026-12-04
 
 ### Added

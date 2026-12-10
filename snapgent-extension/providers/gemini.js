@@ -197,7 +197,22 @@ const ZSProvider = (() => {
   function actionButtons() {
     const ed = getEditor();
     const box = (ed && ed.closest(S.inputArea)) || document.querySelector(S.inputArea);
-    return box ? [...box.querySelectorAll("button")].filter((b) => b.getClientRects().length > 0) : [];
+    const seen = new Set();
+    const out = [];
+    const collect = (root) => {
+      if (!root) return;
+      for (const b of root.querySelectorAll("button")) {
+        if (seen.has(b) || !b.getClientRects().length) continue;
+        seen.add(b);
+        out.push(b);
+      }
+    };
+    collect(box);
+    if (box) {
+      let up = box.parentElement;
+      for (let i = 0; i < 2 && up; i++, up = up.parentElement) collect(up);
+    }
+    return out;
   }
   const buttonLabel = (button) => [
     button.getAttribute("aria-label"),
@@ -211,11 +226,13 @@ const ZSProvider = (() => {
   const findButtonByIcon = (name) => actionButtons().find((b) => iconName(b) === name) || null;
   const SEND_ICON_NAMES = new Set(["arrow_upward", "arrow_forward", "send", "send_outline", "north"]);
   const SEND_BUTTON_LABEL = /(?:^|[\s_-])(send|submit|kirim|envoyer|senden|enviar|invia)(?:$|[\s_-])/i;
+  const NOT_SEND_LABEL = /\b(mic|microphone|dictate|voice|attach|attachment|upload|file|image|photo|lampiran|unggah|mikrofon)\b/i;
   const sendButton = () => actionButtons().find((button) => {
     if (button.disabled || button.getAttribute("aria-disabled") === "true") return false;
+    const label = buttonLabel(button);
+    if (NOT_SEND_LABEL.test(label)) return false;
     const icon = iconName(button).toLowerCase();
     if (SEND_ICON_NAMES.has(icon)) return true;
-    const label = buttonLabel(button);
     if (/\b(stop|cancel|hentikan|berhenti|batalkan)\b/i.test(label)) return false;
     return SEND_BUTTON_LABEL.test(label);
   }) || null;
@@ -529,20 +546,47 @@ const ZSProvider = (() => {
       // with Enter if the composer still holds our text shortly after. Gemini can
       // ignore a synthetic click, so one method alone is not enough.
       const sentOrBusy = () => editorText().trim() === "" || isGenerating();
-      const pressEnter = () => {
+      const pressEnter = (hadButton) => {
         const o = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true, view: window };
         try { ed.focus(); } catch {}
-        diag("send.enterFallback", { hadButton: !!btn });
+        diag("send.enterFallback", { hadButton: !!hadButton });
         ed.dispatchEvent(new KeyboardEvent("keydown", o));
         ed.dispatchEvent(new KeyboardEvent("keypress", o));
         ed.dispatchEvent(new KeyboardEvent("keyup", o));
       };
+      // Angular re-renders the action button on every keystroke / state change,
+      // so a node resolved a moment ago can already be detached when the click
+      // lands - the click goes nowhere and the tool result stays in the
+      // composer. Re-resolve and click once more before falling back.
       if (btn) {
         clickActionButton(btn);
         if (await waitFor(sentOrBusy, 1500)) return true;
+        const fresh = sendButton();
+        if (fresh && fresh !== btn) {
+          diag("send.reclick", {});
+          clickActionButton(fresh);
+          if (await waitFor(sentOrBusy, 1500)) return true;
+        }
       }
-      pressEnter();
-      await waitFor(sentOrBusy, 1500);
+      pressEnter(btn);
+      if (await waitFor(sentOrBusy, 1500)) return true;
+      // Synthetic key events are ignored by Gemini's Quill handler in some
+      // builds, and a click on a detached button does nothing. The composer sits
+      // inside a real <form>: submitting it is the last path the page honours.
+      // NEVER submit a credential form - on the login/OAuth pages the composer
+      // is absent, but a stray match would post the account password.
+      const form = ed.closest("form");
+      const credentialForm = !!form && !!form.querySelector('input[type="password"]');
+      if (form && !credentialForm) {
+        diag("send.requestSubmit", {});
+        try { form.requestSubmit(); } catch { try { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); } catch {} }
+        if (await waitFor(sentOrBusy, 1500)) return true;
+      }
+      // The text IS in the composer and every submit path was tried, so report
+      // the attempt as dispatched: returning false would make the core treat it
+      // as "composer empty" and retype on top of a message possibly on its way.
+      // The core's landed()/retry loop and its banner cover the unconfirmed case.
+      diag("send.notConfirmed", {});
       return true;
     } finally {
       if (relock) { const e2 = getEditor(); if (e2) e2.setAttribute("contenteditable", "false"); }
